@@ -264,8 +264,8 @@ export type Snapshot =
       /** ctx：這張 confirm_token 的 nonce／iat（要做冪等的工具用它推導固定的寫入位置）。 */
       execute: (ctx: ExecCtx) => Promise<ExecResult>;
       /**
-       * 同一張 confirm_token 重送（nonce 已用過）時呼叫：回 ExecResult＝上次其實已經做完，照樣回成功結果（冪等）；
-       * 回 null＝沒有可回的結果，照一般「已用過」拒絕。只有能用 nonce 找回上次結果的工具才提供。
+       * 同一張 confirm_token 重送（nonce 已用過）時呼叫：回 ok＝上次其實已經做完，照樣回成功結果（冪等）；
+       * 回 ok:false＝用它的錯誤訊息拒絕；回 null＝照一般「已用過」拒絕。只有能用 nonce 找回上次結果的工具才提供。
        */
       replay?: (ctx: ExecCtx) => Promise<ExecResult | null>;
     };
@@ -361,6 +361,7 @@ export async function twoStep(
         });
         return jsonText({ executed: true, replay: true, target: snap.ref, ...again.result });
       }
+      if (again && !again.ok) return errText(again.error);
     }
     return errText("這個 confirm_token 已經用過了（每個只能用一次）。要再做一次請重新呼叫（不帶 confirm_token）取得新的。");
   }

@@ -400,6 +400,17 @@ test("🔴 換圖 第一步零寫入；第二步照後台換圖流程寫入（�
   assert.deepEqual(h.writes, ["replace test.mcp source=upload alt=新的說明文字 model=-"]);
 });
 
+test("換圖沒指定 alt：沿用目前的 alt（預覽列出），寫入時明確帶過去", async () => {
+  const h = harness();
+  h.state.siteRows.set("hero.main", h.siteRow("hero.main", { alt: "業主改過的說明" }));
+  h.state.remote = JPEG;
+  const first = await h.call("replace_site_image_from_url", { slot_key: "hero.main", url: "https://img.example/a.jpg" });
+  assert.equal((first.json?.preview as Record<string, unknown>).alt_after, "業主改過的說明");
+  const r = await h.call("replace_site_image_from_url", { slot_key: "hero.main", url: "https://img.example/a.jpg", confirm_token: first.json?.confirm_token });
+  assert.equal(r.isError, false, r.text);
+  assert.deepEqual(h.writes, ["replace hero.main source=upload alt=業主改過的說明 model=-"]);
+});
+
 test("🔴 換圖：預覽後圖位被換過（storage_path 變了）或圖片內容變了 → confirm_token 失效、不寫入", async () => {
   const h = harness();
   h.state.siteRows.set("hero.main", h.siteRow("hero.main"));

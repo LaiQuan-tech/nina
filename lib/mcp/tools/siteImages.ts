@@ -37,6 +37,10 @@ export const SITE_IMAGE_DAILY_LIMITS = {
  * 每張約 20–25 秒，重試一定超時；也避免一次呼叫燒兩次費用）。超時就中止連線、回清楚的錯誤，什麼都沒寫。
  */
 export const IMAGE_GEN_TIMEOUT_MS = 42_000;
+/** 從工具開始執行算起，生成最晚要在第 50 秒結束（留 10 秒給解碼、上傳、寫 DB 與冷啟動）。 */
+const REQUEST_BUDGET_MS = 50_000;
+/** 剩不到 20 秒就不呼叫 AI（Gemini 影像每張約 20–25 秒，硬叫只會逾時又燒費用）。 */
+const MIN_GEN_MS = 20_000;
 
 const SLOT_ARG = z.string().trim().min(1).max(60).describe("圖位 key（例 hero.main、service.canvas、work.1；可用 list_site_images 查）");
 
@@ -172,6 +176,8 @@ export function registerSiteImageTools(server: ToolRegistrar, deps: McpDeps) {
           if (!img.ok) return { ok: false, error: `${img.error}（原圖沒有變更）` };
           const sha = sha256Hex(img.bytes);
           const previousPath = row?.storage_path ?? null;
+          // 沒指定 alt：沿用目前的（業主可能用 update_site_image_alt 改過）；預覽會列出換圖後的 alt 讓使用者確認。
+          const altAfter = args.alt ?? (row?.alt?.trim() ? row.alt : slot.alt);
           return {
             ok: true,
             ref: `站圖 ${slot.slotKey}（${slot.label}）換圖`,
@@ -189,14 +195,14 @@ export function registerSiteImageTools(server: ToolRegistrar, deps: McpDeps) {
                 sha256_prefix: sha.slice(0, 16),
                 source_host: new URL(fetched.finalUrl).hostname,
               },
-              alt_after: args.alt ?? (row?.alt || slot.alt),
+              alt_after: altAfter,
               warnings: [
                 "首頁會立即換成新圖（公開可見），舊圖檔會被刪除、無法復原。",
                 ...(slot.aspect ? [`這個圖位的版面比例是 ${slot.aspect}，比例差太多前台會裁切。`] : []),
               ],
             },
             execute: () =>
-              writeImage(deps, slot, img, { expectedPreviousPath: previousPath, alt: args.alt, source: "upload" }),
+              writeImage(deps, slot, img, { expectedPreviousPath: previousPath, alt: altAfter, source: "upload" }),
           };
         }
       )
@@ -234,6 +240,7 @@ export function registerSiteImageTools(server: ToolRegistrar, deps: McpDeps) {
         args.confirm_token,
         { dailyLimit: SITE_IMAGE_DAILY_LIMITS.regenerate_site_image },
         async (): Promise<Snapshot> => {
+          const startedAt = Date.now();
           const slot = mcpImageSlot(String(args.slot_key));
           if (!slot) return unknownSlot(String(args.slot_key));
           const gen = await deps.data.imageGenInfo();
@@ -247,7 +254,8 @@ export function registerSiteImageTools(server: ToolRegistrar, deps: McpDeps) {
             ref: `站圖 ${slot.slotKey}（${slot.label}）AI 重產`,
             entity: "site_image",
             entityId: slot.slotKey,
-            state: previousPath ?? "none",
+            // 模型也綁進去：兩步之間 GEMINI_IMAGE_MODEL 被改掉，執行的模型就跟預覽不同 → 失效重來
+            state: `${previousPath ?? "none"}|${gen.model}`,
             preview: {
               slot: { key: slot.slotKey, label: slot.label, aspect: slot.aspect },
               current: currentView(row),
@@ -257,6 +265,7 @@ export function registerSiteImageTools(server: ToolRegistrar, deps: McpDeps) {
               estimated_seconds: "約 20–40 秒",
               timeout_seconds: IMAGE_GEN_TIMEOUT_MS / 1000,
               attempts: 1,
+              alt_after: slot.alt,
               warnings: [
                 "確認後會呼叫 AI 生成一次，會產生費用（這一步還沒有呼叫）。",
                 "生成成功會直接換上首頁（公開可見），舊圖檔會被刪除、無法復原；生成失敗或逾時原圖不動。",
@@ -265,8 +274,13 @@ export function registerSiteImageTools(server: ToolRegistrar, deps: McpDeps) {
             },
             execute: async () => {
               let generated;
+              // 時間預算從這次請求開始算（前面的預檢、驗 token、稽核也吃 maxDuration 60），最多 42 秒。
+              const budget = Math.min(IMAGE_GEN_TIMEOUT_MS, REQUEST_BUDGET_MS - (Date.now() - startedAt));
+              if (budget < MIN_GEN_MS) {
+                return { ok: false, error: "這次請求前段處理太久，剩下的時間不夠 AI 生成，沒有呼叫 AI、原圖沒有變動。請重新取得 confirm_token 再試。" };
+              }
               try {
-                generated = await deps.data.generateSiteImage({ prompt, aspect: slot.aspect, timeoutMs: IMAGE_GEN_TIMEOUT_MS });
+                generated = await deps.data.generateSiteImage({ prompt, aspect: slot.aspect, timeoutMs: budget });
               } catch (err) {
                 const msg = err instanceof Error ? err.message : String(err);
                 if (msg === "timeout") {

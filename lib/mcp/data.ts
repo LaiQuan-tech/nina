@@ -5,7 +5,7 @@ import type { IntakeSession } from "@/lib/intakeSessions";
 import { normalizePhone } from "@/lib/members";
 import { resolveProductForOrder } from "@/lib/productLookup";
 import { listSiteImageRecords, uploadSiteImage, type SiteImageAdminRecord } from "@/lib/site/siteImages";
-import { signedPrintUrl, signedPrintUrls } from "@/lib/storage";
+import { removeUploadedPrintFile, signedPrintUrl, signedPrintUrls, statPrintFile } from "@/lib/storage";
 import { decodeBarcode, type StationKey } from "@/lib/workOrder/barcode";
 import { recordScan, type RecordScanResult } from "@/lib/workOrderScans";
 import {
@@ -577,7 +577,6 @@ export async function storePrintFile(path: string, bytes: Buffer, contentType: s
   const client = db();
   const { error } = await client.storage.from("print-files").upload(path, bytes, { contentType, upsert: false });
   if (!error) return "created";
-  const { statPrintFile } = await import("@/lib/storage");
   const stat = await statPrintFile(path);
   if (stat.status === "found" && stat.size === bytes.length) return "exists";
   console.error("[mcp] 存印刷檔失敗", error.message);
@@ -585,7 +584,6 @@ export async function storePrintFile(path: string, bytes: Buffer, contentType: s
 }
 
 export async function removePrintFile(path: string): Promise<boolean> {
-  const { removeUploadedPrintFile } = await import("@/lib/storage");
   return removeUploadedPrintFile(path);
 }
 

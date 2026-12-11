@@ -177,12 +177,24 @@ export function registerFromUrlTools(server: ToolRegistrar, deps: McpDeps) {
                 if (stored === "created") await deps.data.removePrintFile(path);
                 return { ok: false, error: "建立工單失敗（資料庫暫時異常），檔案已清掉、沒有留下半套資料。請稍後重新取得 confirm_token 再試。" };
               }
-              const row = await deps.data.orderByStoragePath(path);
+              // 工單已經建好、背景工作也開始了：之後任何錯誤都不能冒出去讓 AI 以為「沒建成」而重建一張
+              let row: { id: string; order_no: string | null } | null = null;
+              try {
+                row = await deps.data.orderByStoragePath(path);
+              } catch (err) {
+                console.error("[mcp] 建單後回查工單編號失敗（工單已建立）", err instanceof Error ? err.message : err);
+              }
               return done(row ?? { id: r.orderId, order_no: null }, r.created);
             },
             replay: async (ctx) => {
               const row = await deps.data.orderByStoragePath(urlOrderStoragePath(ctx, fileName));
-              return row ? done(row, false) : null;
+              if (row) return done(row, false);
+              return {
+                ok: false,
+                error:
+                  "這個 confirm_token 已經用過，但還查不到它建的工單——可能上一次還在執行中，或上一次失敗了。" +
+                  "請先用 list_work_orders（搜尋檔名）確認有沒有建成，確定沒有再重新取得 confirm_token，避免重複建單。",
+              };
             },
           };
         }

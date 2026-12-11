@@ -5,6 +5,17 @@ import { buildStoragePath, findImageSlot, type SiteImageExtension } from "./imag
 
 const SITE_MEDIA_BUCKET = "site-media";
 
+/**
+ * uploadSiteImage 用到的 supabase-js 子集（只給單元測試注入假 client；正式一律 createAdminSupabase()）。
+ * 型別刻意寬鬆：supabase-js 的 builder 泛型很深，這裡只描述會呼叫到的方法。
+ */
+/* eslint-disable @typescript-eslint/no-explicit-any */
+export type SupabaseLike = {
+  from(table: string): any;
+  storage: { from(bucket: string): any };
+};
+/* eslint-enable @typescript-eslint/no-explicit-any */
+
 export type SiteImageRow = {
   slot_key: string;
   public_url: string | null;
@@ -98,7 +109,7 @@ export async function uploadSiteImage(input: {
   adminId: string;
   width?: number;
   height?: number;
-  /** 指定 alt；沒指定就沿用這個圖位目前的 alt（後台或 MCP 改過的不會被換圖蓋掉），沒有才用程式預設。 */
+  /** 指定 alt；沒指定就用程式預設（圖位的 alt，跟以前後台換圖一樣——換了新圖，舊的描述不一定還對）。 */
   alt?: string;
   /** 'upload'（預設，後台／MCP 換圖）或 'ai'（MCP AI 重產）。 */
   source?: "upload" | "ai";
@@ -106,11 +117,12 @@ export async function uploadSiteImage(input: {
   prompt?: string;
   /**
    * 樂觀鎖（MCP 兩步確認用）：預覽時看到的 storage_path（沒有圖＝null）。現況不同就丟 site_image_conflict，
-   * 什麼都不寫（例：預覽後同事在後台換過圖）。undefined＝不檢查（後台換圖）。
+   * DB 不動、這次上傳的新檔刪掉（例：預覽後同事在後台換過圖）。寫入是條件式（update … where storage_path=預期值），
+   * 不是先查再寫，所以「查完、上傳的那幾秒裡被別人換掉」也擋得住。undefined＝不檢查（後台換圖，維持無條件 upsert）。
    */
   expectedPreviousPath?: string | null;
-}): Promise<SiteImageAdminRecord> {
-  const db = createAdminSupabase();
+}, client?: SupabaseLike): Promise<SiteImageAdminRecord> {
+  const db = client ?? (createAdminSupabase() as unknown as SupabaseLike | null);
   if (!db) throw new Error("site_images_db_not_configured");
 
   const { data: previous, error: previousError } = await db
@@ -123,8 +135,7 @@ export async function uploadSiteImage(input: {
     const current = (previous?.storage_path as string | null | undefined) ?? null;
     if (current !== input.expectedPreviousPath) throw new Error("site_image_conflict");
   }
-  const previousAlt = typeof previous?.alt === "string" && previous.alt.trim() ? (previous.alt as string) : null;
-  const alt = input.alt ?? previousAlt ?? input.slot.alt;
+  const alt = input.alt ?? input.slot.alt;
   const source = input.source ?? "upload";
 
   const storagePath = buildStoragePath(input.slot.slotKey, input.extension);
@@ -157,10 +168,32 @@ export async function uploadSiteImage(input: {
     updated_by: input.adminId,
   };
 
-  const { error: dbError } = await db.from("site_images").upsert(row, { onConflict: "slot_key" });
-  if (dbError) {
-    await db.storage.from(SITE_MEDIA_BUCKET).remove([storagePath]);
-    throw new Error(`site_image_db_failed:${dbError.code}`);
+  if (input.expectedPreviousPath === undefined) {
+    const { error: dbError } = await db.from("site_images").upsert(row, { onConflict: "slot_key" });
+    if (dbError) {
+      await db.storage.from(SITE_MEDIA_BUCKET).remove([storagePath]);
+      throw new Error(`site_image_db_failed:${dbError.code}`);
+    }
+  } else {
+    // 條件式寫入：只有現況仍是預期的 storage_path 才寫；0 列＝被別人換過 → 刪掉新檔、丟衝突。
+    let written = false;
+    let dbError: { code?: string } | null = null;
+    if (previous) {
+      let q = db.from("site_images").update(row).eq("slot_key", input.slot.slotKey);
+      q = input.expectedPreviousPath === null ? q.is("storage_path", null) : q.eq("storage_path", input.expectedPreviousPath);
+      const r = await q.select("slot_key");
+      dbError = r.error;
+      written = !r.error && Array.isArray(r.data) && r.data.length === 1;
+    } else {
+      const r = await db.from("site_images").insert(row);
+      dbError = r.error && r.error.code !== "23505" ? r.error : null;
+      written = !r.error;
+    }
+    if (!written) {
+      await db.storage.from(SITE_MEDIA_BUCKET).remove([storagePath]);
+      if (dbError) throw new Error(`site_image_db_failed:${dbError.code}`);
+      throw new Error("site_image_conflict");
+    }
   }
 
   const oldPath = previous?.storage_path as string | null | undefined;

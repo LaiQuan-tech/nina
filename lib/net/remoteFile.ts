@@ -249,6 +249,8 @@ export function getPinned(
       {
         method: "GET",
         signal,
+        // 不走連線池：池子以 host:port 重用 socket，會跳過下面「釘住 IP」的 lookup
+        agent: false,
         headers: { accept: "*/*", "user-agent": "nina-print-intake/1.0 (+file fetch)" },
         lookup: ((_host: string, opts: { all?: boolean }, cb: (...a: unknown[]) => void) => {
           if (opts && opts.all) cb(null, [{ address: pinned.address, family: pinned.family }]);
@@ -259,13 +261,14 @@ export function getPinned(
         const status = res.statusCode ?? 0;
         const contentType = (res.headers["content-type"] as string | undefined) ?? null;
         if (status >= 300 && status < 400) {
-          res.resume();
+          // 不讀內文（resume 會在背景把任意長的內文讀完、不受上限與逾時約束），直接斷線
           done(() => resolve({ status, location: (res.headers.location as string | undefined) ?? null, body: null, contentType }));
+          res.destroy();
           return;
         }
         if (status < 200 || status >= 300) {
-          res.resume();
           done(() => resolve({ status, location: null, body: null, contentType }));
+          res.destroy();
           return;
         }
         const declared = Number(res.headers["content-length"] ?? "0");
