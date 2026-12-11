@@ -2,6 +2,7 @@
 
 import { Suspense, useState } from "react";
 import { useSearchParams } from "next/navigation";
+import { safeAdminNext } from "@/lib/admin/loginNext";
 
 function LoginForm() {
   const params = useSearchParams();
@@ -23,10 +24,10 @@ function LoginForm() {
       });
       const data = await res.json();
       if (data.ok) {
-        const next = params.get("next");
         // 整頁跳轉而非 router.replace：session 過期時 Link 預取會把「被導去登入頁」的結果快取在目標網址上，
         // 沿用 client router 會又被帶回登入頁；整頁載入同時清掉舊的 router 快取。
-        window.location.replace(next && next.startsWith("/admin") ? next : "/admin");
+        // next 只接受站內 /admin 底下的路徑、保留 query（MCP 授權流程登入後要帶著參數回同意頁），見 lib/admin/loginNext.ts。
+        window.location.replace(safeAdminNext(params.get("next")));
       } else {
         setError(data.message || "登入失敗，請稍後再試。");
       }

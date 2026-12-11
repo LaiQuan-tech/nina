@@ -2,52 +2,15 @@ import { NextResponse } from "next/server";
 import { getWorkOrder, isWorkOrderReadOnly, replaceWorkOrderItems, type WorkOrderItemInput } from "@/lib/workOrders";
 import { listProcessingItems } from "@/lib/erp";
 import { authorizeAdminRequest } from "@/lib/admin/adminRequest";
+import { resolveItemRows, type RawItemRow } from "@/lib/workOrderItems";
 
 export const runtime = "nodejs";
 
-type RawRow = { code?: unknown; name?: unknown; qty?: unknown; unit?: unknown };
+type RawRow = RawItemRow;
 
-/**
- * 把「code + 原始 qty/unit 字串」轉成 replaceWorkOrderItems 要的列。
- * name 預設從 ERP 主檔（erp_processing_items）依 code 反查——多列編輯器本來就是
- * 「只能挑目錄內品項」的設計，不接受自由文字 name（自由文字仍走既有 processing_items
- * 單行欄位）。code 是空字串（「（不使用）」）或查無主檔 → 整列略過，不寫入。
- *
- * 例外：呼叫端（OrderEditForm 的 JS 路徑）對「使用者沒動過的舊資料列」會直接帶 name
- * 上來——這是為了保住 Phase 1 回填留下的 legacy 無代碼列（code 是 null，name 是從舊
- * processing_items 文字切出來的，查不到任何 ERP 主檔）。這種列一律信任前端送來的
- * name、不必也不能比對 ERP，否則「整組原子取代」的第一次儲存就會把這些舊資料無聲刪掉。
- * 無 JS 的原生表單沒有這個欄位，所以這條保護只在 JS 路徑生效（已知限制，見
- * components/order/OrderEditForm.tsx 的註解）。
- *
- * unit：使用者有填就用使用者填的（149 筆裡 14 筆主檔 unit 是 null，必須讓人工補），
- * 沒填才 fallback 用 ERP 主檔的 unit。
- */
+/** ERP 反查規則抽到 lib/workOrderItems.ts（後台表單與 MCP 共用），這裡只負責接上 ERP 目錄。 */
 async function resolveRows(rawRows: RawRow[]): Promise<WorkOrderItemInput[]> {
-  const catalog = await listProcessingItems();
-  const byCode = new Map(catalog.map((item) => [item.code, item]));
-  const rows: WorkOrderItemInput[] = [];
-
-  for (const r of rawRows) {
-    const code = typeof r.code === "string" ? r.code.trim() : "";
-    const passThroughName = typeof r.name === "string" ? r.name.trim().slice(0, 200) : "";
-
-    const qtyRaw =
-      typeof r.qty === "string" ? r.qty.trim() : typeof r.qty === "number" && Number.isFinite(r.qty) ? String(r.qty) : "";
-    const qty = qtyRaw && /^\d+(\.\d+)?$/.test(qtyRaw) ? Number(qtyRaw) : null;
-    const unitRaw = typeof r.unit === "string" ? r.unit.trim() : "";
-
-    if (passThroughName) {
-      rows.push({ code: code || null, name: passThroughName, qty, unit: unitRaw || null });
-      continue;
-    }
-    if (!code) continue;
-    const item = byCode.get(code);
-    if (!item) continue;
-
-    rows.push({ code: item.code, name: item.name, qty, unit: unitRaw || item.unit || null });
-  }
-  return rows;
+  return resolveItemRows(rawRows, await listProcessingItems());
 }
 
 /** 從 FormData 撈出 `${prefix}_code_N` / `${prefix}_qty_N` / `${prefix}_unit_N`，依 N 排序回列陣列。 */

@@ -16,6 +16,7 @@ const NAV = [
   { href: "/admin/scan", label: "掃描站", ic: "▣" },
   { href: "/admin/site-images", label: "網站圖片", ic: "▧" },
   { href: "/admin/users", label: "管理員帳號", ic: "♙" },
+  { href: "/admin/mcp", label: "AI 連線", ic: "✦" },
 ];
 
 // 後台外殼：桌機左側固定功能列；手機收成抽屜（頂端漢堡開關）。

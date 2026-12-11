@@ -10,6 +10,19 @@ const nextConfig = {
     // PDF／.ai 縮圖因此從未產成功。改成不打包、執行時直接 require node_modules，pdfium.wasm 也會被檔案追蹤帶進函式。
     serverComponentsExternalPackages: ["@hyzyla/pdfium"],
   },
+  // 防點擊劫持：後台（含 MCP 授權同意頁 /admin/mcp/connect）一律不准被任何網站嵌進 iframe。
+  // 同意頁按一下「允許」就會把後台操作權交給 AI，被透明 iframe 疊在別的網站上誘導點擊就完了。
+  async headers() {
+    const noFrame = [
+      { key: "X-Frame-Options", value: "DENY" },
+      { key: "Content-Security-Policy", value: "frame-ancestors 'none'" },
+    ];
+    return [
+      { source: "/admin", headers: noFrame },
+      { source: "/admin/:path*", headers: noFrame },
+      { source: "/oauth/:path*", headers: noFrame },
+    ];
+  },
 };
 
 export default nextConfig;
