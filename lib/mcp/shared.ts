@@ -79,6 +79,12 @@ export const EXPECTED_UPDATED_AT_ARG = z
   .optional()
   .describe("預覽回傳的 confirm_args 裡的值，原樣帶回即可（用來確認預覽後工單沒被別人改過）。第一次預覽請不要帶。");
 
+export const PREVIEW_TOKEN_ARG = z
+  .string()
+  .max(4200)
+  .optional()
+  .describe("預覽回傳的 confirm_args 裡的值，原樣帶回即可（證明這組參數預覽過）。第一次預覽請不要帶。");
+
 export const CONFIRM_TOKEN_ARG = z
   .string()
   .max(4200)
@@ -87,7 +93,8 @@ export const CONFIRM_TOKEN_ARG = z
 
 export const DRY_RUN_NOTE =
   "【先預覽再執行】第一次呼叫（dry_run 省略或 true）只回目前狀態與會改什麼，不寫入；向使用者說明、取得同意後，" +
-  "把回傳的 confirm_args 原樣帶回再呼叫一次才會執行（執行前會重新檢查一次，資料變了會拒絕）。";
+  "把回傳的 confirm_args 原樣帶回再呼叫一次才會執行（confirm_args 含 preview_token，10 分鐘內有效、不能改任何參數；" +
+  "執行前會重新檢查一次，資料變了會拒絕）。";
 
 export const TWO_STEP_NOTE =
   "【兩步確認】第一次呼叫（不帶 confirm_token）不會做任何事，只回預覽與 confirm_token（10 分鐘內有效、只能用一次、" +
@@ -139,12 +146,49 @@ export type Plan =
       execute: () => Promise<ExecResult>;
     };
 
+/** 控制參數：不算進「要執行的內容」（preview_token 綁的是其餘參數）。 */
+function withoutControl(args: Record<string, unknown>): Record<string, unknown> {
+  const rest: Record<string, unknown> = { ...args };
+  delete rest.dry_run;
+  delete rest.preview_token;
+  return rest;
+}
+
+/**
+ * 預覽後寫入。執行（dry_run=false）時必須帶預覽回傳的 preview_token：它是對「預覽當下這位管理員、這個工具、
+ * 這組 confirm_args」的簽章（同一把 confirm 金鑰、10 分鐘）。所以 AI 不能跳過預覽，也不能預覽 A、執行時改成 A＋B。
+ * 預覽之後資料被改過則由各工具的 expected_*（樂觀鎖）擋下。
+ */
 export async function previewThenRun(
   deps: McpDeps,
   tool: string,
-  dryRun: boolean | undefined,
+  args: Record<string, unknown>,
   plan: () => Promise<Plan>
 ): Promise<ToolResult> {
+  const dryRun = args.dry_run as boolean | undefined;
+  const key = deps.confirmKey();
+  if (!key) return errText("伺服器沒有可用的確認金鑰，寫入工具目前無法使用。");
+  const actor = deps.actor();
+  const nowSec = Math.floor(deps.now().getTime() / 1000);
+  const bind = (confirmArgs: Record<string, unknown>) => ({
+    tool: `preview.${tool}`,
+    sub: actor.adminId,
+    aud: actor.aud,
+    args: confirmArgs,
+    state: "-",
+  });
+  if (dryRun === false) {
+    const v = verifyConfirmToken(key, args.preview_token, bind(withoutControl(args)), nowSec);
+    if (!v.ok) {
+      const why =
+        v.reason === "malformed"
+          ? "正式執行必須帶預覽回傳的 confirm_args（含 preview_token）。請先預覽（dry_run 省略）一次。"
+          : v.reason === "args_changed"
+            ? "參數跟預覽時不同（confirm_args 必須原樣帶回）。請用新的參數重新預覽。"
+            : v.message;
+      return errText(why);
+    }
+  }
   let p: Plan;
   try {
     p = await plan();
@@ -171,7 +215,15 @@ export async function previewThenRun(
       warnings: p.warnings ?? [],
       will_execute: p.willExecute,
       ...(p.willExecute ? {} : { blocked_reason: p.blockedReason ?? "目前條件不符，無法執行。" }),
-      ...(p.willExecute ? { confirm_args: { ...p.confirmArgs, dry_run: false } } : {}),
+      ...(p.willExecute
+        ? {
+            confirm_args: {
+              ...p.confirmArgs,
+              dry_run: false,
+              preview_token: signConfirmToken(key, bind(p.confirmArgs), nowSec).token,
+            },
+          }
+        : {}),
       next_step: p.willExecute
         ? "這只是預覽，還沒有執行。請把 changes 與 warnings 告訴使用者、取得明確同意後，用 confirm_args 原樣再呼叫一次。"
         : "目前條件不符，用 dry_run=false 呼叫也會被拒絕。",
@@ -293,6 +345,20 @@ export async function twoStep(
     diff: { preview: snap.preview, args },
   });
   if (!started) return errText("稽核紀錄寫入失敗，為安全起見沒有執行。請稍後再試。");
+  // 每日上限的第二道：先寫再數。併發送出多個第二步時，每個請求數到的都包含自己與先寫進去的；
+  // 只有數到 ≤ 上限的才執行，所以同一天最多執行 dailyLimit 次（併發時可能少放行、不會多放行）。
+  if (opts.dailyLimit) {
+    let after: number;
+    try {
+      after = await deps.countToday(`mcp.${tool}`);
+    } catch (err) {
+      console.error("[mcp] 每日上限複查失敗", tool, err instanceof Error ? err.message : err);
+      return errText("暫時無法確認今天的使用次數，為安全起見沒有執行。請稍後再試。");
+    }
+    if (after > opts.dailyLimit) {
+      return errText(`「${tool}」今天已達每位管理員每日上限 ${opts.dailyLimit} 次（台北時間午夜重置），沒有執行。`);
+    }
+  }
 
   let r: ExecResult;
   try {

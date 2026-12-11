@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { getIntakeSessions } from "@/lib/intakeSessions";
+import { requireActiveAdminPage } from "@/lib/admin/adminPageGuard";
 
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
@@ -19,6 +20,7 @@ function fmt(iso: string): string {
 }
 
 export default async function CasesPage() {
+  await requireActiveAdminPage(); // 帳號停用立即失效（換頁也會檢查），見 lib/admin/adminPageGuard.ts
   const cases = await getIntakeSessions(200);
   return (
     <main style={{ maxWidth: 1100, margin: "0 auto", padding: "28px 20px" }}>

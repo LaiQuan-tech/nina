@@ -1,7 +1,7 @@
 import { createAdminSupabase } from "@/lib/supabase";
 import { taipeiDayStartIso, listMcpAudit, type AuditLogRow } from "@/lib/audit";
 import { listProcessingItems, type ProcessingItemOption } from "@/lib/erp";
-import { getIntakeSession, type IntakeSession } from "@/lib/intakeSessions";
+import type { IntakeSession } from "@/lib/intakeSessions";
 import { normalizePhone } from "@/lib/members";
 import { resolveProductForOrder } from "@/lib/productLookup";
 import { listSiteImageRecords, type SiteImageAdminRecord } from "@/lib/site/siteImages";
@@ -10,8 +10,6 @@ import { decodeBarcode, type StationKey } from "@/lib/workOrder/barcode";
 import { recordScan, type RecordScanResult } from "@/lib/workOrderScans";
 import {
   buildWorkOrderSearchTerm,
-  getWorkOrderItems,
-  getWorkOrdersBySession,
   listWorkOrders,
   replaceWorkOrderItems,
   type ProductResolution,
@@ -183,7 +181,7 @@ export async function recentScans(limit: number): Promise<RecentScan[]> {
 }
 
 export async function listProductionWorkOrders(filters: WorkOrderListFilters): Promise<WorkOrderListResult> {
-  return listWorkOrders({ ...filters, includeDemo: false });
+  return listWorkOrders({ ...filters, includeDemo: false }, { throwOnError: true });
 }
 
 /** 依參照找正式工單（demo 一律查不到）。參照看不懂回 null。 */
@@ -267,14 +265,53 @@ export async function listCases(opts: {
   return { rows: (data as CaseListRow[] | null) ?? [], total: count ?? 0 };
 }
 
-/** 正式案件（getIntakeSession 已濾 is_demo=false）。id 不是 UUID 直接回 null。 */
-export async function getCase(id: string): Promise<IntakeSession | null> {
+export type CaseDetail = Pick<
+  IntakeSession,
+  | "id"
+  | "session_id"
+  | "contact_name"
+  | "contact_email"
+  | "contact_phone"
+  | "messages"
+  | "message_count"
+  | "submitted_count"
+  | "status"
+  | "last_file_name"
+  | "created_at"
+  | "updated_at"
+  | "is_demo"
+> & { member_id: string | null };
+
+/** 正式案件（不選 user_ip／user_agent）。id 不是 UUID 直接回 null；查詢失敗 throw。 */
+export async function getCase(id: string): Promise<CaseDetail | null> {
   if (!UUID_RE.test(id)) return null;
-  return getIntakeSession(id);
+  const { data, error } = await db()
+    .from("intake_sessions")
+    .select(
+      "id, session_id, contact_name, contact_email, contact_phone, messages, message_count, submitted_count, status, last_file_name, member_id, created_at, updated_at, is_demo"
+    )
+    .eq("id", id)
+    .eq("is_demo", false)
+    .maybeSingle();
+  if (error) throw new Error(`intake_sessions lookup failed: ${error.message}`);
+  return (data as CaseDetail | null) ?? null;
 }
 
-export async function caseOrders(sessionId: string): Promise<SessionWorkOrderRow[]> {
-  return getWorkOrdersBySession(sessionId);
+export type CaseOrderRow = SessionWorkOrderRow & { status: string; station: string | null; created_at: string };
+
+/**
+ * 案件底下的正式工單。⚠️ 參數是 intake_sessions.session_id（前端產生的那組，建單時存進 work_orders.session_id），
+ * 不是 intake_sessions.id——後台案件頁同樣用 c.session_id（app/admin/(shell)/cases/[id]/page.tsx）。查詢失敗 throw。
+ */
+export async function caseOrders(sessionKey: string): Promise<CaseOrderRow[]> {
+  const { data, error } = await db()
+    .from("work_orders")
+    .select("id, order_no, product_name, material_raw, product_matched, file_name, status, station, created_at")
+    .eq("session_id", sessionKey)
+    .eq("is_demo", false)
+    .order("created_at", { ascending: false });
+  if (error) throw new Error(`case orders failed: ${error.message}`);
+  return (data as CaseOrderRow[] | null) ?? [];
 }
 
 const MEMBER_COLUMNS =
@@ -366,7 +403,7 @@ export async function memberOrders(memberId: string, limit: number): Promise<Mem
 /* ------------------------------------------------------------------ ERP */
 
 export async function lookupProduct(spec: string): Promise<ProductResolution> {
-  return resolveProductForOrder(spec, "");
+  return resolveProductForOrder(spec, "", { throwOnError: true });
 }
 
 export type ProductSearchRow = {

@@ -152,8 +152,14 @@ function harness(initial: Partial<WorkOrder> = {}): Harness {
     workOrderEvents: async () => state.events,
     signPreviewUrls: async (paths: Array<string | null>) => paths.map((p) => (p ? `https://signed.example/${p}?token=SECRET` : null)),
     listCases: async () => ({ rows: [], total: 0 }),
-    getCase: async () => null,
-    caseOrders: async () => [],
+    getCase: async (id: string) =>
+      id === "cccccccc-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+        ? { id, session_id: "front-session-key", contact_name: "王", contact_email: null, contact_phone: null, messages: [], message_count: 0, submitted_count: 1, status: "submitted", last_file_name: null, member_id: null, created_at: "", updated_at: "", is_demo: false }
+        : null,
+    caseOrders: async (key: string) => {
+      writes.push(`(read) caseOrders ${key}`);
+      return [];
+    },
     listMembers: async () => ({ rows: [], total: 0 }),
     getMember: async () => null,
     memberOrders: async () => [],
@@ -223,9 +229,10 @@ function harness(initial: Partial<WorkOrder> = {}): Harness {
       strictAudits.push(e);
       return true;
     },
-    countToday: async () => {
+    countToday: async (action) => {
       if (state.countToday instanceof Error) throw state.countToday;
-      return state.countToday;
+      // 跟真的 audit_log 一樣：已經寫進去的 mcp.<工具> 執行紀錄也算
+      return state.countToday + strictAudits.filter((a) => a.action === action).length;
     },
     consumeConfirmNonce: async (nonce) => {
       if (usedNonces.has(nonce)) return false;
@@ -547,6 +554,72 @@ test("唯讀工具：每次記一筆 mcp.read.* 精簡稽核；get_work_order �
   assert.equal(h.audits.at(-1)?.action, "mcp.read.list_work_orders");
   const fn = await h.call("validate_filename", { file_name: "bad.pdf" });
   assert.equal(fn.json?.ok, false);
+});
+
+test("🔴 預覽後寫入綁預覽：跳過預覽、預覽 A 執行 A＋B、換人執行 → 全部拒絕不寫入", async () => {
+  const h = harness();
+  // 跳過預覽：自己從 get_work_order 拿 updated_at 硬送
+  const skip = await h.call("update_work_order", {
+    order: "CK1151211-0099",
+    fields: { ship_address: "台北市" },
+    expected_updated_at: h.state.order.updated_at,
+    dry_run: false,
+  });
+  assert.equal(skip.isError, true);
+  assert.match(skip.text, /preview_token/);
+  // 預覽 remark，執行時偷加 ship_address
+  const p = await h.call("update_work_order", { order: "CK1151211-0099", fields: { remark: "急件" } });
+  const ca = p.json?.confirm_args as Record<string, unknown>;
+  assert.ok(typeof ca.preview_token === "string");
+  const widened = await h.call("update_work_order", { ...ca, fields: { remark: "急件", ship_address: "台北市" } });
+  assert.equal(widened.isError, true);
+  assert.match(widened.text, /參數跟預覽時不同/);
+  // 換一位管理員拿同一份 confirm_args
+  h.setActor({ adminId: ADMIN_B, email: "b@x.tw", displayName: "B" });
+  const other = await h.call("update_work_order", ca);
+  assert.equal(other.isError, true);
+  h.setActor({ adminId: ADMIN_A, email: "a@chengsheng.tw", displayName: "小美" });
+  // 10 分鐘後過期
+  h.setNow(new Date(T0.getTime() + (CONFIRM_TTL_SECONDS + 1) * 1000));
+  assert.equal((await h.call("update_work_order", ca)).isError, true);
+  h.setNow(T0);
+  // 補產縮圖不能直接 dry_run=false
+  assert.equal((await h.call("regenerate_thumbnail", { order: "CK1151211-0099", dry_run: false })).isError, true);
+  assert.deepEqual(realWrites(h), []);
+  // 原樣帶回才執行
+  const ok = await h.call("update_work_order", ca);
+  assert.equal(ok.isError, false, ok.text);
+  assert.equal(realWrites(h).length, 1);
+});
+
+test("🔴 每日上限擋得住併發：先拿 35 張 confirm_token 再同時送出第二步，最多只執行 30 次", async () => {
+  const h = harness();
+  const tokens: string[] = [];
+  for (let i = 0; i < 35; i++) tokens.push(await firstStep(h, "get_original_file_link", { order: "CK1151211-0099" }));
+  const results = await Promise.all(
+    tokens.map((t) => h.call("get_original_file_link", { order: "CK1151211-0099", confirm_token: t }))
+  );
+  const executed = realWrites(h).filter((w) => w.startsWith("signOriginal")).length;
+  assert.ok(executed <= 30, `executed=${executed}`);
+  assert.equal(results.filter((r) => !r.isError).length, executed);
+  // 依序送：第 31 次一定被擋
+  const h2 = harness();
+  h2.state.countToday = 29;
+  const t1 = await firstStep(h2, "get_original_file_link", { order: "CK1151211-0099" });
+  const t2 = await firstStep(h2, "get_original_file_link", { order: "CK1151211-0099" });
+  assert.equal((await h2.call("get_original_file_link", { order: "CK1151211-0099", confirm_token: t1 })).isError, false);
+  const over = await h2.call("get_original_file_link", { order: "CK1151211-0099", confirm_token: t2 });
+  assert.equal(over.isError, true);
+  assert.match(over.text, /每日上限 30 次/);
+  assert.equal(realWrites(h2).filter((w) => w.startsWith("signOriginal")).length, 1);
+});
+
+test("get_case：用案件的 session_id（不是案件主鍵）找工單，跟後台案件頁一樣", async () => {
+  const h = harness();
+  const r = await h.call("get_case", { case_id: "cccccccc-bbbb-4ccc-8ddd-eeeeeeeeeeee" });
+  assert.equal(r.isError, false, r.text);
+  assert.ok(h.writes.includes("(read) caseOrders front-session-key"));
+  assert.equal("user_ip" in (r.json?.case as object), false);
 });
 
 /* ------------------------------------------------------------------ confirm token 純函式 */

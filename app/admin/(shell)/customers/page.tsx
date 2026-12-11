@@ -1,5 +1,6 @@
 import CustomerKnowledgeList from "@/components/admin/CustomerKnowledgeList";
 import { listKnowledgeCustomers } from "@/lib/admin/customerKnowledge";
+import { requireActiveAdminPage } from "@/lib/admin/adminPageGuard";
 
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
@@ -7,6 +8,7 @@ export const revalidate = 0;
 const INDUSTRIES = ["餐飲零售", "活動行銷", "婚禮企劃", "建設營造", "品牌零售", "展覽市集", "醫療空間", "文化展演"];
 
 export default async function CustomersPage({ searchParams }: { searchParams?: { q?: string; tier?: string; industry?: string; status?: string } }) {
+  await requireActiveAdminPage(); // 帳號停用立即失效（換頁也會檢查），見 lib/admin/adminPageGuard.ts
   const customers = await listKnowledgeCustomers({
     query: searchParams?.q,
     customerTier: searchParams?.tier,

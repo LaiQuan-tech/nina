@@ -1,10 +1,12 @@
 import SiteImagesManager from "@/components/admin/SiteImagesManager";
 import { listSiteImageRecords } from "@/lib/site/siteImages";
+import { requireActiveAdminPage } from "@/lib/admin/adminPageGuard";
 
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
 
 export default async function SiteImagesPage() {
+  await requireActiveAdminPage(); // 帳號停用立即失效（換頁也會檢查），見 lib/admin/adminPageGuard.ts
   const images = await listSiteImageRecords();
   return (
     <main className="adm-site-page">

@@ -54,20 +54,25 @@ type MatchProductV2Row = {
  */
 export async function resolveProductForOrder(
   spec: string,
-  fallbackProductName: string
+  fallbackProductName: string,
+  opts: { throwOnError?: boolean } = {}
 ): Promise<ProductResolution> {
   const db = createAdminSupabase();
   if (!db || !spec) {
+    if (opts.throwOnError && !db) throw new Error("db_not_configured");
     return { productName: fallbackProductName, productCode: null, matched: false };
   }
 
   let row: MatchProductV2Row | null = null;
   try {
     const { data, error } = await db.rpc("match_product_v2", { p_spec: spec.trim() });
+    // throwOnError（MCP 用）：RPC 出錯要丟出去，不要被當成「查無此商品」。建單路徑不帶，照舊 soft 處理。
+    if (error && opts.throwOnError) throw new Error(`match_product_v2 failed: ${error.message}`);
     if (!error && data) {
       row = (Array.isArray(data) ? data[0] : data) as MatchProductV2Row | undefined ?? null;
     }
-  } catch {
+  } catch (err) {
+    if (opts.throwOnError) throw err;
     row = null;
   }
 

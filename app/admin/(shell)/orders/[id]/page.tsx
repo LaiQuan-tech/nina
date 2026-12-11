@@ -18,6 +18,7 @@ import OrderEditForm from "@/components/order/OrderEditForm";
 import PrintButton from "@/components/order/PrintButton";
 import FtpStatusCard from "@/components/order/FtpStatusCard";
 import StationEventsCard from "@/components/order/StationEventsCard";
+import { requireActiveAdminPage } from "@/lib/admin/adminPageGuard";
 
 export const dynamic = "force-dynamic";
 // ⚠️ 一定要有：Next 14 的 force-dynamic 只管「每次請求重新渲染」，不會關掉 fetch 的 Data Cache。
@@ -32,6 +33,7 @@ export default async function AdminOrderPage({
   params: { id: string };
   searchParams?: { legacy?: string };
 }) {
+  await requireActiveAdminPage(); // 帳號停用立即失效（換頁也會檢查），見 lib/admin/adminPageGuard.ts
   const order = await getWorkOrder(params.id);
   if (!order) notFound();
   const readOnly = isWorkOrderReadOnly(order);

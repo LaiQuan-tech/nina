@@ -1,10 +1,10 @@
-import { getActiveAdminFromCookies } from "@/lib/admin/adminSession";
 import { listMcpAudit, type AuditLogRow } from "@/lib/audit";
 import { readMcpAdminRow } from "@/lib/mcp-oauth/admin";
 import { currentOAuthBaseUrl } from "@/lib/mcp-oauth/base";
 import { resourceFor } from "@/lib/mcp-oauth/core";
 import { oauthSecret } from "@/lib/mcp-oauth/http";
 import RevokeButton from "./RevokeButton";
+import { requireActiveAdminPage } from "@/lib/admin/adminPageGuard";
 
 // 「AI 連線」管理頁：連接器網址與連線步驟、撤銷我的所有 AI 連線、最近 50 筆 MCP 稽核。
 // 稽核要即時：force-dynamic 擋不住 Next 14 的 Data Cache，查詢一律走 no-store 的 createAdminSupabase（lib/audit.ts）。
@@ -32,7 +32,7 @@ function actionLabel(row: AuditLogRow): string {
 }
 
 export default async function McpAdminPage() {
-  const auth = await getActiveAdminFromCookies();
+  const admin = await requireActiveAdminPage(); // 帳號停用立即失效（換頁也會檢查），見 lib/admin/adminPageGuard.ts
   const enabled = Boolean(oauthSecret());
   const endpoint = resourceFor(currentOAuthBaseUrl());
 
@@ -41,7 +41,7 @@ export default async function McpAdminPage() {
   let loadError = false;
   try {
     const [me, audit] = await Promise.all([
-      auth.ok ? readMcpAdminRow(auth.admin.id) : Promise.resolve(null),
+      readMcpAdminRow(admin.id),
       listMcpAudit({ limit: 50 }),
     ]);
     allowed = Boolean(me?.mcp_allowed);

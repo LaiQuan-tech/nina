@@ -2,6 +2,7 @@ import Link from "next/link";
 import { listWorkOrders, type WorkOrderListRow } from "@/lib/workOrders";
 import { STATION_LABELS, type StationKey } from "@/lib/workOrder/barcode";
 import { progressLabel } from "@/lib/members";
+import { requireActiveAdminPage } from "@/lib/admin/adminPageGuard";
 
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
@@ -148,6 +149,7 @@ function OrderRow({ order, today }: { order: WorkOrderListRow; today: string }) 
 }
 
 export default async function OrdersPage({ searchParams }: { searchParams?: SearchParams }) {
+  await requireActiveAdminPage(); // 帳號停用立即失效（換頁也會檢查），見 lib/admin/adminPageGuard.ts
   const sp = searchParams ?? {};
   const status = sp.status && sp.status !== "all" ? sp.status : undefined;
   const station = sp.station && sp.station !== "all" ? sp.station : undefined;

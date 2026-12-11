@@ -3,11 +3,13 @@ import { notFound } from "next/navigation";
 import CustomerProfileEditor from "@/components/admin/CustomerProfileEditor";
 import CustomerTimeline from "@/components/admin/CustomerTimeline";
 import { getKnowledgeCustomer } from "@/lib/admin/customerKnowledge";
+import { requireActiveAdminPage } from "@/lib/admin/adminPageGuard";
 
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
 
 export default async function CustomerDetailPage({ params }: { params: { id: string } }) {
+  await requireActiveAdminPage(); // 帳號停用立即失效（換頁也會檢查），見 lib/admin/adminPageGuard.ts
   const customer = await getKnowledgeCustomer(params.id);
   if (!customer) notFound();
   return <main className="adm-crm-page">

@@ -579,7 +579,10 @@ async function fetchWorkOrderPage(
  * page 永遠夾在 [1, pageCount]（pageCount 至少為 1）——要求超出範圍的頁碼不會 404，
  * 而是安靜地退回有效範圍內（0 筆時等同回第 1 頁的空結果）。
  */
-export async function listWorkOrders(filters: WorkOrderListFilters = {}): Promise<WorkOrderListResult> {
+export async function listWorkOrders(
+  filters: WorkOrderListFilters = {},
+  opts: { throwOnError?: boolean } = {}
+): Promise<WorkOrderListResult> {
   const pageSize = PAGE_SIZE;
   const sort = resolveWorkOrderSort(filters.sort);
 
@@ -587,9 +590,17 @@ export async function listWorkOrders(filters: WorkOrderListFilters = {}): Promis
   const rawPage = Number.isFinite(rawPageNum) && rawPageNum > 0 ? Math.min(rawPageNum, 100000) : 1;
 
   const db = createAdminSupabase();
-  if (!db) return { rows: [], total: 0, page: 1, pageSize, pageCount: 1 };
+  if (!db) {
+    if (opts.throwOnError) throw new Error("db_not_configured");
+    return { rows: [], total: 0, page: 1, pageSize, pageCount: 1 };
+  }
 
   const first = await fetchWorkOrderPage(db, filters, sort, rawPage, pageSize);
+  // throwOnError（MCP 用）：查詢真的失敗就丟出去，不要讓呼叫端把 DB 錯誤當成「0 筆」。
+  // 頁碼超出範圍時 PostgREST 回 416（PGRST103），那不是錯誤，下面會用夾好的頁碼重查。
+  if (opts.throwOnError && first.error && (first.error as { code?: string }).code !== "PGRST103") {
+    throw new Error(`work_orders list failed: ${first.error.message}`);
+  }
   const total = first.count ?? 0;
   const pageCount = Math.max(1, Math.ceil(total / pageSize));
   const page = Math.min(Math.max(rawPage, 1), pageCount);
@@ -606,6 +617,7 @@ export async function listWorkOrders(filters: WorkOrderListFilters = {}): Promis
   // 查詢因此把 pageCount 算成 1；如果不重算，回傳的 pageCount 會卡在錯的 1，跟真正重查後
   // 拿到的 total 對不上（小資料量時剛好兩者都算出 1，巧合蓋掉這個問題，資料量一長大就會現形）。
   const second = await fetchWorkOrderPage(db, filters, sort, page, pageSize);
+  if (opts.throwOnError && second.error) throw new Error(`work_orders list failed: ${second.error.message}`);
   const total2 = second.count ?? total;
   const pageCount2 = Math.max(1, Math.ceil(total2 / pageSize));
   return { rows: second.data ?? [], total: total2, page, pageSize, pageCount: pageCount2 };

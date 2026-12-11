@@ -14,6 +14,7 @@ import {
   DRY_RUN_NOTE,
   EXPECTED_UPDATED_AT_ARG,
   ORDER_ARG,
+  PREVIEW_TOKEN_ARG,
   previewThenRun,
   WRITE,
   type Plan,
@@ -90,12 +91,13 @@ export function registerWriteTools(server: ToolRegistrar, deps: McpDeps) {
         order: ORDER_ARG,
         fields: FIELDS_SCHEMA.describe("要改的欄位與新值（只帶要改的）"),
         expected_updated_at: EXPECTED_UPDATED_AT_ARG,
+        preview_token: PREVIEW_TOKEN_ARG,
         dry_run: DRY_RUN_ARG,
       }),
       annotations: WRITE,
     },
     async (args) =>
-      previewThenRun(deps, "update_work_order", args.dry_run, async (): Promise<Plan> => {
+      previewThenRun(deps, "update_work_order", args, async (): Promise<Plan> => {
         const found = await loadProductionOrder(deps, args.order);
         if (!found.ok) return found;
         const order = found.order;
@@ -172,17 +174,19 @@ export function registerWriteTools(server: ToolRegistrar, deps: McpDeps) {
           .max(30)
           .describe("新的完整清單（空陣列＝清空）"),
         expected_items_hash: z.string().max(64).optional().describe("預覽回傳的 confirm_args 裡的值，原樣帶回即可"),
+        preview_token: PREVIEW_TOKEN_ARG,
         dry_run: DRY_RUN_ARG,
       }),
       annotations: WRITE,
     },
     async (args) =>
-      previewThenRun(deps, "set_work_order_items", args.dry_run, async (): Promise<Plan> => {
+      previewThenRun(deps, "set_work_order_items", args, async (): Promise<Plan> => {
         const found = await loadProductionOrder(deps, args.order);
         if (!found.ok) return found;
         const order = found.order;
         const kind = args.kind as "processing" | "accessory";
         const [allItems, catalog] = await Promise.all([deps.data.workOrderItems(order.id), deps.data.processingItems()]);
+        if (catalog.length === 0) return { ok: false, error: "ERP 加工主檔讀不到（可能暫時異常），請稍後再試。資料沒有被改動。" };
         const current = allItems.filter((i) => i.kind === kind);
         const byCode = new Map(catalog.map((c) => [c.code, c]));
         const legacyNames = new Set(current.filter((i) => !i.code).map((i) => i.name));
@@ -273,12 +277,13 @@ export function registerWriteTools(server: ToolRegistrar, deps: McpDeps) {
         order: ORDER_ARG,
         station: z.enum(["output", "process", "accessory", "packed"]).describe("站別"),
         expected_updated_at: EXPECTED_UPDATED_AT_ARG,
+        preview_token: PREVIEW_TOKEN_ARG,
         dry_run: DRY_RUN_ARG,
       }),
       annotations: WRITE,
     },
     async (args) =>
-      previewThenRun(deps, "record_station", args.dry_run, async (): Promise<Plan> => {
+      previewThenRun(deps, "record_station", args, async (): Promise<Plan> => {
         const found = await loadProductionOrder(deps, args.order);
         if (!found.ok) return found;
         const order = found.order;
@@ -350,11 +355,11 @@ export function registerWriteTools(server: ToolRegistrar, deps: McpDeps) {
         `已有縮圖、人工補的圖、不支援的格式、或自動產圖已試滿 ${THUMBNAIL_MAX_TRIES} 次都不會再產，需要人工在後台補圖）。` +
         "可能要 5–30 秒。" +
         DRY_RUN_NOTE,
-      inputSchema: z.object({ order: ORDER_ARG, dry_run: DRY_RUN_ARG }),
+      inputSchema: z.object({ order: ORDER_ARG, preview_token: PREVIEW_TOKEN_ARG, dry_run: DRY_RUN_ARG }),
       annotations: WRITE,
     },
     async (args) =>
-      previewThenRun(deps, "regenerate_thumbnail", args.dry_run, async (): Promise<Plan> => {
+      previewThenRun(deps, "regenerate_thumbnail", args, async (): Promise<Plan> => {
         const found = await loadProductionOrder(deps, args.order);
         if (!found.ok) return found;
         const order = found.order;

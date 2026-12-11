@@ -415,7 +415,7 @@ test("🔴 授權碼真正只能用一次：換過的碼，別的 instance（記
   assert.equal(db.size, 1);
   __TEST_ONLY__.resetUsedCodes(); // 換一台 instance：記憶體表是空的
   await rejects(exchangeToken(tokenParams(params), null, SECRET, BASE, yes, { now: NOW + 5, markCodeUsed }), "invalid_grant");
-  // 持久紀錄查詢失敗：fail closed（throw、不發 token）
+  // 持久紀錄查詢失敗：fail closed（throw、不發 token），而且同一台 instance 上同一張碼之後還能重試
   __TEST_ONLY__.resetUsedCodes();
   const code2 = mintCode(authorizedReq(c.client_id), OWNER, 0, SECRET, NOW);
   await assert.rejects(
@@ -427,6 +427,9 @@ test("🔴 授權碼真正只能用一次：換過的碼，別的 instance（記
     }),
     /db down/,
   );
+  const retried = await exchangeToken(tokenParams({ ...params, code: code2 }), null, SECRET, BASE, yes, { now: NOW + 1, markCodeUsed });
+  assert.ok(retried.access_token, "DB 暫時失敗後重試同一張碼要成功");
+  await rejects(exchangeToken(tokenParams({ ...params, code: code2 }), null, SECRET, BASE, yes, { now: NOW + 2, markCodeUsed }), "invalid_grant");
 });
 
 test("🔴 金鑰來源：有 MCP_OAUTH_SECRET 用它；沒有就從 ADMIN_SESSION_SECRET 以 HKDF 推導（OAuth 與 confirm 兩把互相獨立）", () => {

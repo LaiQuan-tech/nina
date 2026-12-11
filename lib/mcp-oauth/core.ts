@@ -832,6 +832,11 @@ export type ExchangeOptions = { now?: number; markCodeUsed?: CodeUseMarker };
 /** 記憶體內「這張授權碼用過了」：同一個 instance 的第一層（便宜）。跨 instance 靠注入的 markCodeUsed。 */
 const usedCodes = new Map<string, number>();
 
+function codeAlreadyUsed(jti: string, now: number): boolean {
+  const e = usedCodes.get(jti);
+  return e !== undefined && e > now;
+}
+
 function markCodeUsed(jti: string, exp: number, now: number): boolean {
   for (const [k, e] of usedCodes) if (e <= now) usedCodes.delete(k);
   if (usedCodes.has(jti)) return false;
@@ -916,11 +921,15 @@ export async function exchangeToken(
     if (typeof code.ep !== "number" || !(await isOwner(code.sub, code.ep))) {
       throw new OAuthError("invalid_grant", "the authorizing administrator is no longer allowed");
     }
-    if (!markCodeUsed(code.jti, code.exp, now)) {
+    // 用過了沒：先看記憶體（便宜），再寫持久紀錄（mcp_oauth_used_codes 主鍵，跨 instance），最後才記進記憶體。
+    // 順序是刻意的：持久紀錄寫入暫時失敗（throw → 500）時記憶體還沒標記，同一張碼 5 分鐘內可以重試。
+    if (codeAlreadyUsed(code.jti, now)) {
       throw new OAuthError("invalid_grant", "code already used");
     }
-    // 第二層：持久紀錄（mcp_oauth_used_codes 主鍵）。別的 instance 已經換過這張碼 → 重放。
     if (opts.markCodeUsed && !(await opts.markCodeUsed(code.jti, code.exp))) {
+      throw new OAuthError("invalid_grant", "code already used");
+    }
+    if (!markCodeUsed(code.jti, code.exp, now)) {
       throw new OAuthError("invalid_grant", "code already used");
     }
     return issuePair({ sub: code.sub, cid, sc: code.sc, aud, at0: code.at0, ep: code.ep }, secret, now);

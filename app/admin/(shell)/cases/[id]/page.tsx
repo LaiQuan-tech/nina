@@ -3,6 +3,7 @@ import { notFound } from "next/navigation";
 import TranscriptView from "@/components/admin/TranscriptView";
 import { getIntakeSession } from "@/lib/intakeSessions";
 import { getWorkOrdersBySession } from "@/lib/workOrders";
+import { requireActiveAdminPage } from "@/lib/admin/adminPageGuard";
 
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
@@ -30,6 +31,7 @@ function Field({ label, value }: { label: string; value: React.ReactNode }) {
 }
 
 export default async function CaseDetailPage({ params }: { params: { id: string } }) {
+  await requireActiveAdminPage(); // 帳號停用立即失效（換頁也會檢查），見 lib/admin/adminPageGuard.ts
   const c = await getIntakeSession(params.id);
   if (!c) notFound();
   const orders = await getWorkOrdersBySession(c.session_id);

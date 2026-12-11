@@ -17,7 +17,8 @@ import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypt
 
 export const CONFIRM_TTL_SECONDS = 10 * 60;
 
-export type ConfirmArgs = Record<string, string | number | boolean | null>;
+/** 工具參數（可巢狀：update_work_order 的 fields、set_work_order_items 的 items）。雜湊時遞迴排序 key。 */
+export type ConfirmArgs = Record<string, unknown>;
 
 export type ConfirmPayload = {
   v: 1;
@@ -60,14 +61,22 @@ function b64url(buf: Buffer): string {
   return buf.toString("base64url");
 }
 
-/** 參數的正規化 JSON：key 排序、undefined 拿掉。{a,b} 與 {b,a} 是同一組參數。 */
-export function canonicalArgs(args: ConfirmArgs): string {
-  const sorted: ConfirmArgs = {};
-  for (const key of Object.keys(args).sort()) {
-    const v = args[key];
-    if (v !== undefined) sorted[key] = v;
+function canonicalValue(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(canonicalValue);
+  if (v && typeof v === "object") {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(v as Record<string, unknown>).sort()) {
+      const x = (v as Record<string, unknown>)[key];
+      if (x !== undefined) out[key] = canonicalValue(x);
+    }
+    return out;
   }
-  return JSON.stringify(sorted);
+  return v;
+}
+
+/** 參數的正規化 JSON：每一層 key 排序、undefined 拿掉。{a,b} 與 {b,a} 是同一組參數。 */
+export function canonicalArgs(args: ConfirmArgs): string {
+  return JSON.stringify(canonicalValue(args));
 }
 
 export function argsHash(args: ConfirmArgs): string {

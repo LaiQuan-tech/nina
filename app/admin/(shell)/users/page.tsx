@@ -1,10 +1,12 @@
 import UsersManager from "@/components/admin/UsersManager";
 import { listAdmins } from "@/lib/adminUsers";
+import { requireActiveAdminPage } from "@/lib/admin/adminPageGuard";
 
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
 
 export default async function UsersPage() {
+  await requireActiveAdminPage(); // 帳號停用立即失效（換頁也會檢查），見 lib/admin/adminPageGuard.ts
   const users = await listAdmins();
   return (
     <main style={{ maxWidth: 900, margin: "0 auto", padding: "28px 20px 60px" }}>

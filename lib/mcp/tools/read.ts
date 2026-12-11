@@ -227,7 +227,8 @@ export function registerReadTools(server: ToolRegistrar, deps: McpDeps) {
         async () => {
           const c = await deps.data.getCase(args.case_id);
           if (!c || c.is_demo) return errText("找不到這個案件（只查得到正式資料）。");
-          const orders = await deps.data.caseOrders(c.id);
+          // 工單的 session_id 存的是前端那組 session_id，不是案件主鍵（跟後台案件頁一樣）
+          const orders = await deps.data.caseOrders(c.session_id);
           const max = args.transcript_max_messages ?? 50;
           const messages = Array.isArray(c.messages) ? c.messages : [];
           return jsonText({
@@ -241,7 +242,7 @@ export function registerReadTools(server: ToolRegistrar, deps: McpDeps) {
               message_count: c.message_count,
               submitted_count: c.submitted_count,
               last_file_name: c.last_file_name,
-              member_id: (c as { member_id?: string | null }).member_id ?? null,
+              member_id: c.member_id ?? null,
               created_at: c.created_at,
               updated_at: c.updated_at,
             },
@@ -391,6 +392,7 @@ export function registerReadTools(server: ToolRegistrar, deps: McpDeps) {
     async ({ q, group }) =>
       readTool(deps, "list_processing_items", { entity: "erp_processing_item", summary: "加工／配件主檔" }, async () => {
         const all = await deps.data.processingItems();
+        if (all.length === 0) return errText("ERP 加工主檔讀不到（可能暫時異常），請稍後再試。");
         const kw = (q ?? "").toLowerCase();
         const rows = all.filter(
           (i) => (!kw || i.name.toLowerCase().includes(kw) || i.code.toLowerCase().includes(kw)) && (!group || i.group === group)

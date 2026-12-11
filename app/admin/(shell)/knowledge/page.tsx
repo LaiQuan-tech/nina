@@ -1,11 +1,13 @@
 import ServiceKnowledgeSearch from "@/components/admin/ServiceKnowledgeSearch";
 import { searchServiceKnowledge } from "@/lib/admin/customerKnowledge";
 import { truncateExcerpt } from "@/lib/admin/customerKnowledgeView";
+import { requireActiveAdminPage } from "@/lib/admin/adminPageGuard";
 
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
 
 export default async function KnowledgePage({ searchParams }: { searchParams?: { q?: string; type?: string } }) {
+  await requireActiveAdminPage(); // 帳號停用立即失效（換頁也會檢查），見 lib/admin/adminPageGuard.ts
   const query = searchParams?.q?.trim() || "";
   const type = ["conversation", "quote", "order"].includes(searchParams?.type || "") ? searchParams!.type! : "all";
   // 比對用全文（searchServiceKnowledge 內），顯示只送約 80 字：卡片 CSS 本來就只顯示 2 行。
