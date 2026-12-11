@@ -183,7 +183,8 @@ export function registerSiteImageTools(server: ToolRegistrar, deps: McpDeps) {
             ref: `站圖 ${slot.slotKey}（${slot.label}）換圖`,
             entity: "site_image",
             entityId: slot.slotKey,
-            state: `${sha}|${previousPath ?? "none"}`,
+            // alt 也綁進去：兩步之間 alt 被改過，實際寫入的就不是預覽顯示的 → 失效重來
+            state: `${sha}|${previousPath ?? "none"}|${altAfter}`,
             preview: {
               slot: { key: slot.slotKey, label: slot.label, aspect: slot.aspect },
               current: currentView(row),
