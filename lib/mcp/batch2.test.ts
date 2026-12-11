@@ -496,6 +496,7 @@ test("🔴 AI 重產：逾時／被安全規則擋／產出不是合法圖片 �
   for (const [err, re] of [
     [new Error("timeout"), /超過 42 秒，已中止，原圖沒有任何變動/],
     [new Error("blocked_SAFETY"), /安全規則/],
+    [new Error('http_402: {"error":{"code":402}}'), /額度用完/],
     [Buffer.from("not an image"), /沒有通過檢查/],
   ] as Array<[Buffer | Error, RegExp]>) {
     const h = harness();

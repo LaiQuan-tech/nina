@@ -291,6 +291,9 @@ export function registerSiteImageTools(server: ToolRegistrar, deps: McpDeps) {
                   };
                 }
                 if (msg.startsWith("blocked_")) return { ok: false, error: "AI 拒絕生成這個內容（安全規則），原圖沒有變動。請調整 extra_prompt。" };
+                if (msg.startsWith("http_402") || msg.startsWith("http_429")) {
+                  return { ok: false, error: "AI 影像服務的額度用完或暫時限流（Gemini 回 402／429），原圖沒有變動。請到 Google AI Studio 確認帳務後再試。" };
+                }
                 if (msg === "gemini_not_configured") return { ok: false, error: "這個環境沒有設定 AI 影像金鑰，原圖沒有變動。" };
                 console.error("[mcp] AI 生成站圖失敗", msg);
                 return { ok: false, error: `AI 生成失敗（${msg.slice(0, 80)}），原圖沒有變動。可以稍後重新取得 confirm_token 再試一次。` };
