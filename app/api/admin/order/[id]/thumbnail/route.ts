@@ -1,6 +1,5 @@
 import { NextResponse } from "next/server";
-import { cookies } from "next/headers";
-import { ADMIN_COOKIE, readSessionToken } from "@/lib/adminAuth";
+import { adminDenial, getActiveAdminFromCookies } from "@/lib/admin/adminSession";
 import { getWorkOrder, isWorkOrderReadOnly } from "@/lib/workOrders";
 import { createAdminSupabase } from "@/lib/supabase";
 import { uploadThumbnail } from "@/lib/storage";
@@ -12,12 +11,6 @@ export const maxDuration = 60;
 
 const MAX_BYTES = 8 * 1024 * 1024; // 8MB
 
-async function currentAdminId(): Promise<string | null> {
-  const token = cookies().get(ADMIN_COOKIE)?.value;
-  const secret = process.env.ADMIN_SESSION_SECRET;
-  if (!token || !secret) return null;
-  return (await readSessionToken(token, secret))?.sub ?? null;
-}
 
 function hasTrustedOrigin(req: Request): boolean {
   const origin = req.headers.get("origin");
@@ -58,9 +51,11 @@ export async function POST(req: Request, { params }: { params: { id: string } })
     return NextResponse.json({ ok: false, error: "bad_origin" }, { status: 403 });
   }
 
-  const adminId = await currentAdminId();
-  if (!adminId) {
-    return NextResponse.json({ ok: false, error: "unauthorized" }, { status: 401 });
+  // cookie 有效之外還要帳號現在仍啟用（停用＝401，查詢失敗＝503），見 lib/admin/adminSession.ts。
+  const auth = await getActiveAdminFromCookies();
+  if (!auth.ok) {
+    const denial = adminDenial(auth.reason);
+    return NextResponse.json({ ok: false, error: denial.error }, { status: denial.status });
   }
 
   const order = await getWorkOrder(params.id);

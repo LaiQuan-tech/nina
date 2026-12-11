@@ -96,3 +96,95 @@ test("pushWorkOrderToFtp：只設定部分環境變數（例如漏 FTP_PASS）�
     }
   }
 });
+
+// ── 2026-12-11：FTP 狀態機收斂成一份（attemptFtpPush） ──────────────────────────
+import {
+  attemptFtpPush,
+  ftpFailurePatch,
+  MAX_FTP_TRIES,
+  type FtpAttemptDeps,
+  type FtpRow,
+} from "./push";
+
+function fakeFtp(results: Array<"ok" | Error>) {
+  const saves: Array<{ id: string; patch: Record<string, unknown> }> = [];
+  const pushed: string[] = [];
+  let i = 0;
+  const deps: FtpAttemptDeps = {
+    push: async (order) => {
+      pushed.push(order.file_name);
+      const r = results[Math.min(i++, results.length - 1)];
+      if (r instanceof Error) throw r;
+      return { ok: true, remotePath: `/網站收稿/${order.customer_name}/${order.file_name}` };
+    },
+    save: async (id, patch) => {
+      saves.push({ id, patch });
+      return true;
+    },
+    now: () => new Date("2026-12-11T10:00:00Z"),
+  };
+  return { deps, saves, pushed };
+}
+
+const row = (meta: Record<string, unknown> = {}, extra: Partial<FtpRow> = {}): FtpRow => ({
+  id: "order-1",
+  storage_path: "orders/202612/x.pdf",
+  file_name: "x.pdf",
+  customer_name: "百陽廣告",
+  ftp_status: "pending",
+  ftp_meta: meta,
+  is_demo: false,
+  ...extra,
+});
+
+test("🔴 FTP 狀態機：每次失敗 tries+1；未達上限維持 pending（Cron 會再撿），第 5 次才 failed", async () => {
+  let meta: Record<string, unknown> = {};
+  for (let n = 1; n <= MAX_FTP_TRIES; n++) {
+    const { deps, saves } = fakeFtp([new Error("530 Login incorrect")]);
+    const out = await attemptFtpPush(row(meta), {}, deps);
+    assert.equal(out.result, "failed");
+    const expected = n >= MAX_FTP_TRIES ? "failed" : "pending";
+    assert.equal(out.result === "failed" && out.ftp_status, expected, `第 ${n} 次`);
+    assert.equal(saves.length, 1);
+    assert.equal(saves[0].patch.ftp_status, expected);
+    meta = saves[0].patch.ftp_meta as Record<string, unknown>;
+    assert.equal(meta.tries, n);
+    assert.equal(meta.last_error, "530 Login incorrect");
+  }
+});
+
+test("🔴 人工／MCP 重推（resetTries）：先歸 0 標回 pending 再推；失敗是 tries=1 仍 pending（以前直接 failed、Cron 不再撿）", async () => {
+  const { deps, saves } = fakeFtp([new Error("timeout")]);
+  const out = await attemptFtpPush(row({ tries: 5, last_error: "old" }, { ftp_status: "failed" }), { resetTries: true }, deps);
+  assert.deepEqual(
+    saves.map((s) => s.patch.ftp_status),
+    ["pending", "pending"],
+    "先標回 pending（同步呼叫被砍也留給 Cron），失敗後仍 pending"
+  );
+  assert.equal((saves[0].patch.ftp_meta as Record<string, unknown>).tries, 0);
+  assert.equal(out.result === "failed" && out.tries, 1);
+  assert.equal(out.result === "failed" && out.ftp_status, "pending");
+});
+
+test("FTP 狀態機：成功 → ok＋路徑＋pushed_at，tries 歸 0、last_error 清掉；demo 單不推也不寫", async () => {
+  const { deps, saves, pushed } = fakeFtp(["ok"]);
+  const out = await attemptFtpPush(row({ tries: 3, last_error: "x" }), {}, deps);
+  assert.deepEqual(out, { result: "ok", ftp_status: "ok", remotePath: "/網站收稿/百陽廣告/x.pdf" });
+  assert.equal(saves.length, 1);
+  assert.equal(saves[0].patch.ftp_status, "ok");
+  assert.equal(saves[0].patch.ftp_path, "/網站收稿/百陽廣告/x.pdf");
+  const meta = saves[0].patch.ftp_meta as Record<string, unknown>;
+  assert.equal(meta.tries, 0);
+  assert.equal(meta.last_error, null);
+  assert.equal(meta.pushed_at, "2026-12-11T10:00:00.000Z");
+  assert.deepEqual(pushed, ["x.pdf"]);
+
+  const demo = fakeFtp(["ok"]);
+  assert.deepEqual(await attemptFtpPush(row({}, { is_demo: true }), { resetTries: true }, demo.deps), {
+    result: "skipped",
+    reason: "demo",
+  });
+  assert.equal(demo.saves.length + demo.pushed.length, 0);
+  // 壞掉的 meta（非物件）當成 0 次
+  assert.equal(ftpFailurePatch("garbage", "e", new Date()).ftp_meta.tries, 1);
+});

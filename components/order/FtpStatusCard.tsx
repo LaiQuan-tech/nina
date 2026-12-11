@@ -55,7 +55,7 @@ export default function FtpStatusCard({
         <h2>NAS 推送狀態</h2>
         <span>{label}</span>
       </div>
-      {status === "failed" && lastError && (
+      {status !== "ok" && lastError && (
         <p style={{ margin: "0 0 12px", color: "#b91c1c", fontSize: 12.5 }}>失敗原因：{lastError}</p>
       )}
       <button type="button" className="adm-action-button secondary" onClick={retry} disabled={busy}>

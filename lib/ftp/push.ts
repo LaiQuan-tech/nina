@@ -1,14 +1,21 @@
-import { Client as FtpClient } from "basic-ftp";
 import { Readable } from "node:stream";
 import iconv from "iconv-lite";
 import { downloadPrintFile } from "@/lib/storage";
 import { createAdminSupabase } from "@/lib/supabase";
 
-const MAX_FTP_TRIES = 5;
-
 // 印刷檔自動推上美強光 Synology NAS 的 FTP（網站收稿資料夾）。
-// 見 supabase/work_order_ftp_schema.sql：收檔存進 Supabase Storage 後標 ftp_status='pending'，
-// 由 app/api/cron/ftp-push 非同步推、失敗重試；這支只管「推一筆」，不管排程與重試次數。
+// 見 supabase/work_order_ftp_schema.sql：收檔存進 Supabase Storage 後標 ftp_status='pending'。
+//
+// ── 狀態機（2026-12-11 收斂成一份：attemptFtpPush）─────────────────────────────
+// 以前「收檔背景推」「每日 Cron」「後台重推」三處各寫一份、規則不同（後台重推失敗直接 failed、tries=1，
+// Cron 只撿 pending → 之後再也不會自動重試）。現在四個入口（含 MCP 的 retry_ftp_push）都走 attemptFtpPush：
+//   · 任何一次失敗：tries+1；未達 MAX_FTP_TRIES 維持 'pending'（Cron 會再撿），達上限才 'failed'。
+//   · 成功：'ok'＋ftp_path＋pushed_at，tries 歸 0（tries＝「連續失敗次數」）。
+//   · 人工／MCP 重推（resetTries）：先把 tries 歸 0、標回 'pending' 再推一次；這次失敗就是 tries=1、仍 pending。
+//   · demo 工單一律不推（skipped，不寫任何東西）。
+
+/** 連續失敗幾次後停在 'failed'（不再由 Cron 自動重試，改人工／MCP 重推）。 */
+export const MAX_FTP_TRIES = 5;
 
 const DEFAULT_PORT = 21;
 const DEFAULT_BASE_DIR = "網站收稿";
@@ -91,10 +98,20 @@ export function sanitizeCustomerDirName(name: string | null | undefined): string
   return cleaned || UNCATEGORIZED_DIR;
 }
 
-function buildRemotePaths(config: FtpConfig, order: FtpPushableOrder): { dir: string; filePath: string } {
+function buildRemotePaths(config: Pick<FtpConfig, "baseDir">, order: FtpPushableOrder): { dir: string; filePath: string } {
   const customerDir = sanitizeCustomerDirName(order.customer_name);
   const dir = `/${config.baseDir}/${customerDir}`.replace(/\/{2,}/g, "/");
   return { dir, filePath: `${dir}/${order.file_name}` };
+}
+
+/**
+ * 預覽用：這張單推上 NAS 會寫到哪個路徑（不連線、不讀 secret）。
+ * configured=false 代表這個環境沒設 FTP 連線資訊，真的推會失敗（MCP 預覽要講清楚）。
+ */
+export function previewFtpRemotePath(order: FtpPushableOrder): { configured: boolean; filePath: string } {
+  const configured = Boolean(process.env.FTP_HOST?.trim() && process.env.FTP_USER?.trim() && process.env.FTP_PASS);
+  const baseDir = process.env.FTP_BASE_DIR?.trim() || DEFAULT_BASE_DIR;
+  return { configured, filePath: buildRemotePaths({ baseDir }, order).filePath };
 }
 
 /**
@@ -120,6 +137,8 @@ export async function pushWorkOrderToFtp(order: FtpPushableOrder): Promise<FtpPu
 
   const { dir, filePath } = buildRemotePaths(config, order);
 
+  // basic-ftp 在真的要推時才載入（MCP 端點等會 import 這支的地方不會因此在頂層載入它）。
+  const { Client: FtpClient } = await import("basic-ftp");
   const client = new FtpClient(CONNECT_TIMEOUT_MS);
   // ⚠️ 已知風險，真 NAS 測試時務必留意：basic-ftp 的 access() 內部固定會送兩次
   // "OPTS UTF8 ON"（登入前一次、useDefaultSettings() 內一次，見
@@ -148,55 +167,140 @@ export async function pushWorkOrderToFtp(order: FtpPushableOrder): Promise<FtpPu
   }
 }
 
+/* ------------------------------------------------------------------ 狀態機 */
+
+export type FtpMeta = {
+  tries?: number;
+  last_error?: string | null;
+  last_try_at?: string;
+  pushed_at?: string;
+  [key: string]: unknown;
+};
+
+export function asFtpMeta(value: unknown): FtpMeta {
+  return value && typeof value === "object" && !Array.isArray(value) ? (value as FtpMeta) : {};
+}
+
+export function ftpTries(meta: unknown): number {
+  const n = Number(asFtpMeta(meta).tries ?? 0);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+}
+
+/** 推成功要寫回的欄位。 */
+export function ftpSuccessPatch(meta: unknown, remotePath: string, now: Date) {
+  return {
+    ftp_status: "ok" as const,
+    ftp_path: remotePath,
+    ftp_meta: { ...asFtpMeta(meta), tries: 0, pushed_at: now.toISOString(), last_error: null },
+  };
+}
+
+/** 推失敗要寫回的欄位：tries+1；未達上限維持 pending（Cron 會再撿），達上限才 failed。 */
+export function ftpFailurePatch(meta: unknown, message: string, now: Date) {
+  const tries = ftpTries(meta) + 1;
+  return {
+    ftp_status: (tries >= MAX_FTP_TRIES ? "failed" : "pending") as "failed" | "pending",
+    ftp_meta: { ...asFtpMeta(meta), tries, last_error: message.slice(0, 500), last_try_at: now.toISOString() },
+  };
+}
+
+/** 人工／MCP 重推前：tries 歸 0、標回 pending（就算這次同步推送逾時被砍，Cron 還是撿得到）。 */
+export function ftpResetPatch(meta: unknown) {
+  return { ftp_status: "pending" as const, ftp_meta: { ...asFtpMeta(meta), tries: 0 } };
+}
+
+export type FtpRow = FtpPushableOrder & {
+  id: string;
+  ftp_status?: string | null;
+  ftp_meta: unknown;
+  is_demo?: boolean | null;
+};
+
+export const FTP_ROW_COLUMNS = "id, storage_path, file_name, customer_name, ftp_status, ftp_meta, is_demo";
+
+export type FtpAttemptDeps = {
+  push(order: FtpPushableOrder): Promise<FtpPushResult>;
+  /** 寫回 work_orders；回 false＝寫入失敗（只記 log，不改變這次推送的結果）。 */
+  save(orderId: string, patch: Record<string, unknown>): Promise<boolean>;
+  now(): Date;
+};
+
+export type FtpAttemptOutcome =
+  | { result: "ok"; ftp_status: "ok"; remotePath: string }
+  | { result: "failed"; ftp_status: "pending" | "failed"; tries: number; error: string }
+  | { result: "skipped"; reason: "demo" };
+
+export function defaultFtpAttemptDeps(): FtpAttemptDeps {
+  return {
+    push: pushWorkOrderToFtp,
+    save: async (orderId, patch) => {
+      const db = createAdminSupabase();
+      if (!db) return false;
+      try {
+        // .eq("is_demo", false)：狀態只寫正式工單（demo 在 attemptFtpPush 已先擋，這是第二道）。
+        const { error } = await db.from("work_orders").update(patch).eq("id", orderId).eq("is_demo", false);
+        if (error) console.error(`[ftp] 寫回狀態失敗 (${orderId}):`, error.message);
+        return !error;
+      } catch (err) {
+        console.error(`[ftp] 寫回狀態時拋錯 (${orderId}):`, err);
+        return false;
+      }
+    },
+    now: () => new Date(),
+  };
+}
+
+/**
+ * 推一筆並寫回狀態——四個入口（收檔背景、每日 Cron、後台重推、MCP retry_ftp_push）共用的唯一狀態機。
+ * 永不 throw：任何失敗都落在回傳值與 ftp_status／ftp_meta。
+ */
+export async function attemptFtpPush(
+  row: FtpRow,
+  opts: { resetTries?: boolean } = {},
+  deps: FtpAttemptDeps = defaultFtpAttemptDeps()
+): Promise<FtpAttemptOutcome> {
+  if (row.is_demo) return { result: "skipped", reason: "demo" };
+  let meta = asFtpMeta(row.ftp_meta);
+  if (opts.resetTries) {
+    const reset = ftpResetPatch(meta);
+    meta = reset.ftp_meta;
+    await deps.save(row.id, reset);
+  }
+  try {
+    const result = await deps.push({
+      storage_path: row.storage_path,
+      file_name: row.file_name,
+      customer_name: row.customer_name,
+    });
+    await deps.save(row.id, ftpSuccessPatch(meta, result.remotePath, deps.now()));
+    return { result: "ok", ftp_status: "ok", remotePath: result.remotePath };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error(`[ftp] 推送失敗 (${row.id}):`, message);
+    const patch = ftpFailurePatch(meta, message, deps.now());
+    await deps.save(row.id, patch);
+    return { result: "failed", ftp_status: patch.ftp_status, tries: patch.ftp_meta.tries, error: message };
+  }
+}
+
+/** 依 id 讀推送需要的欄位：undefined＝查詢失敗；null＝查無此單。 */
+export async function readFtpRow(orderId: string): Promise<FtpRow | null | undefined> {
+  const db = createAdminSupabase();
+  if (!db) return undefined;
+  const { data, error } = await db.from("work_orders").select(FTP_ROW_COLUMNS).eq("id", orderId).maybeSingle();
+  if (error) return undefined;
+  return (data as FtpRow | null) ?? null;
+}
+
 /**
  * 收檔當下即時推一筆並寫回狀態（給 app/api/upload 用 waitUntil 在背景可靠執行）。
  * 永不 throw——推送是「非同步、不擋客人」的，任何失敗都只落狀態，交給每日 Cron 與後台「重推」補。
- * 成功→ftp_status='ok'；失敗→tries+1，未達上限維持 'pending'（Cron 會再撿），達上限才 'failed'。
  * FTP 未設定（本機／未接環境）或 demo 單→回 'skipped'，維持既有狀態不動。
  */
 export async function pushAndRecordByOrderId(orderId: string): Promise<"ok" | "failed" | "skipped"> {
   if (!process.env.FTP_HOST) return "skipped"; // 未接 FTP 的環境：留 pending 給 Cron，不churn
-  const db = createAdminSupabase();
-  if (!db) return "skipped";
-
-  const { data } = await db
-    .from("work_orders")
-    .select("id, storage_path, file_name, customer_name, ftp_meta, is_demo")
-    .eq("id", orderId)
-    .maybeSingle();
-  if (!data || data.is_demo) return "skipped";
-
-  const baseMeta = (data.ftp_meta ?? {}) as Record<string, unknown>;
-  try {
-    const result = await pushWorkOrderToFtp({
-      storage_path: data.storage_path,
-      file_name: data.file_name,
-      customer_name: data.customer_name,
-    });
-    await db
-      .from("work_orders")
-      .update({
-        ftp_status: "ok",
-        ftp_path: result.remotePath,
-        ftp_meta: { ...baseMeta, pushed_at: new Date().toISOString(), last_error: null },
-      })
-      .eq("id", orderId);
-    return "ok";
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    console.error(`[ftp/pushAndRecord] 推送失敗 (${orderId}):`, message);
-    const tries = Number((baseMeta as { tries?: unknown }).tries ?? 0) + 1;
-    try {
-      await db
-        .from("work_orders")
-        .update({
-          ftp_status: tries >= MAX_FTP_TRIES ? "failed" : "pending",
-          ftp_meta: { ...baseMeta, tries, last_error: message, last_try_at: new Date().toISOString() },
-        })
-        .eq("id", orderId);
-    } catch {
-      /* 寫狀態也失敗就算了，Cron 還是會用舊的 pending 撿到 */
-    }
-    return "failed";
-  }
+  const row = await readFtpRow(orderId);
+  if (!row) return "skipped";
+  const outcome = await attemptFtpPush(row);
+  return outcome.result;
 }

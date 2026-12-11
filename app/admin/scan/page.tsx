@@ -1,7 +1,5 @@
 import { redirect } from "next/navigation";
-import { cookies } from "next/headers";
-import { ADMIN_COOKIE, readSessionToken } from "@/lib/adminAuth";
-import { getAdminById } from "@/lib/adminUsers";
+import { getActiveAdminFromCookies } from "@/lib/admin/adminSession";
 import { listRecentScans } from "@/lib/workOrders";
 import ScanStation from "@/components/admin/ScanStation";
 
@@ -13,14 +11,17 @@ export const dynamic = "force-dynamic";
 export const revalidate = 0;
 
 export default async function ScanPage() {
-  const token = cookies().get(ADMIN_COOKIE)?.value;
-  const secret = process.env.ADMIN_SESSION_SECRET;
-  const session = token && secret ? await readSessionToken(token, secret) : null;
-  if (!session) redirect("/admin/login");
+  // cookie 有效之外還要帳號現在仍啟用（2026-12-11：停用的管理員要立刻失效，見 lib/admin/adminSession.ts）。
+  const auth = await getActiveAdminFromCookies();
+  if (!auth.ok) {
+    if (auth.reason === "unavailable") {
+      return <p style={{ padding: 24, fontSize: 15 }}>暫時無法確認登入狀態，請稍後重新整理。</p>;
+    }
+    redirect("/admin/login");
+  }
 
-  // 兩個查詢互不依賴：並行（以前先等管理員姓名、再查最近掃描，多一趟往返）。
-  const [admin, initialRecent] = await Promise.all([getAdminById(session.sub), listRecentScans(20)]);
-  const adminLabel = admin?.name || admin?.email || session.email;
+  const initialRecent = await listRecentScans(20);
+  const adminLabel = auth.admin.name || auth.admin.email;
 
   return <ScanStation adminLabel={adminLabel} initialRecent={initialRecent} />;
 }

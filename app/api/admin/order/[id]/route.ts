@@ -2,13 +2,18 @@ import { NextResponse } from "next/server";
 import { getWorkOrder, isWorkOrderReadOnly, updateWorkOrder } from "@/lib/workOrders";
 import { validateWorkOrderPatch } from "@/lib/workOrderValidation";
 import { authorizeAdminRequest } from "@/lib/admin/adminRequest";
-import { getAdminById } from "@/lib/adminUsers";
 import { recordManualStationOverride } from "@/lib/workOrderScans";
 import type { StationKey } from "@/lib/workOrder/barcode";
+import { adminDenial, getActiveAdminFromCookies } from "@/lib/admin/adminSession";
 
 export const runtime = "nodejs";
 
 export async function GET(_req: Request, { params }: { params: { id: string } }) {
+  const auth = await getActiveAdminFromCookies();
+  if (!auth.ok) {
+    const denial = adminDenial(auth.reason);
+    return NextResponse.json({ ok: false, error: denial.error }, { status: denial.status });
+  }
   const order = await getWorkOrder(params.id);
   if (!order) return NextResponse.json({ ok: false, error: "not_found" }, { status: 404 });
   return NextResponse.json({ ok: true, order });
@@ -43,12 +48,11 @@ export async function PATCH(req: Request, { params }: { params: { id: string } }
   // 讓 work_orders.station 直接變 null 即可，見 lib/workOrderScans.ts 的函式註解）。
   const nextStation = validation.values.station;
   if (typeof nextStation === "string" && nextStation !== existing.station) {
-    const admin = await getAdminById(auth.adminId);
     await recordManualStationOverride({
       workOrderId: params.id,
       station: nextStation as StationKey,
       adminId: auth.adminId,
-      adminName: admin?.name || admin?.email || null,
+      adminName: auth.admin.name || auth.admin.email || null,
     }).catch((err) => console.error("[admin/order PATCH] recordManualStationOverride threw:", err));
   }
 

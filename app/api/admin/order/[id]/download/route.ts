@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { getWorkOrder, isWorkOrderReadOnly } from "@/lib/workOrders";
 import { signedPrintUrl } from "@/lib/storage";
+import { adminDenial, getActiveAdminFromCookies } from "@/lib/admin/adminSession";
 
 export const runtime = "nodejs";
 // ⚠️ 一定要有：這個 module 只有 GET、又沒讀 cookies()/req，Next 14 會把它當成可快取的路由（revalidate 預設 false），
@@ -12,6 +13,12 @@ export const revalidate = 0;
 // GET → 產生限時簽名網址後轉址下載（bucket 維持私有，不對外公開）。
 // 本路由位於 /api/admin/* 之下，已由 middleware 保護：未登入回 401。
 export async function GET(_req: Request, { params }: { params: { id: string } }) {
+  // middleware 只驗 cookie 簽章；原檔是客戶機密，這裡再確認帳號現在仍啟用。
+  const auth = await getActiveAdminFromCookies();
+  if (!auth.ok) {
+    const denial = adminDenial(auth.reason);
+    return NextResponse.json({ ok: false, error: denial.error }, { status: denial.status });
+  }
   const order = await getWorkOrder(params.id);
   if (!order) {
     return NextResponse.json({ ok: false, error: "not_found" }, { status: 404 });

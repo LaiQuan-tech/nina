@@ -1,7 +1,6 @@
 import { NextResponse } from "next/server";
-import { cookies } from "next/headers";
 import { revalidatePath } from "next/cache";
-import { ADMIN_COOKIE, readSessionToken } from "@/lib/adminAuth";
+import { adminDenial, getActiveAdminFromCookies } from "@/lib/admin/adminSession";
 import { decodeImageMetadata } from "@/lib/site/imageDecode";
 import { MAX_SITE_IMAGE_BYTES, validateSiteImageInput } from "@/lib/site/imageUpload";
 import { listSiteImageRecords, uploadSiteImage } from "@/lib/site/siteImages";
@@ -17,12 +16,6 @@ const ERROR_MESSAGES: Record<string, string> = {
   invalid_image: "圖片已損壞或無法解碼",
 };
 
-async function currentAdminId(): Promise<string | null> {
-  const token = cookies().get(ADMIN_COOKIE)?.value;
-  const secret = process.env.ADMIN_SESSION_SECRET;
-  if (!token || !secret) return null;
-  return (await readSessionToken(token, secret))?.sub ?? null;
-}
 
 function hasTrustedOrigin(req: Request): boolean {
   const origin = req.headers.get("origin");
@@ -30,6 +23,11 @@ function hasTrustedOrigin(req: Request): boolean {
 }
 
 export async function GET() {
+  const auth = await getActiveAdminFromCookies();
+  if (!auth.ok) {
+    const denial = adminDenial(auth.reason);
+    return NextResponse.json({ ok: false, error: denial.error }, { status: denial.status });
+  }
   try {
     return NextResponse.json({ ok: true, images: await listSiteImageRecords() });
   } catch (error) {
@@ -43,10 +41,14 @@ export async function POST(req: Request) {
     return NextResponse.json({ ok: false, error: "bad_origin", message: "無效的請求來源" }, { status: 403 });
   }
 
-  const adminId = await currentAdminId();
-  if (!adminId) {
-    return NextResponse.json({ ok: false, error: "unauthorized", message: "請重新登入" }, { status: 401 });
+  // cookie 有效之外還要帳號現在仍啟用（停用＝401，查詢失敗＝503），見 lib/admin/adminSession.ts。
+  const auth = await getActiveAdminFromCookies();
+  if (!auth.ok) {
+    const denial = adminDenial(auth.reason);
+    const message = denial.status === 503 ? "暫時無法確認登入狀態，請稍後再試" : "請重新登入";
+    return NextResponse.json({ ok: false, error: denial.error, message }, { status: denial.status });
   }
+  const adminId = auth.admin.id;
 
   let form: FormData;
   try {

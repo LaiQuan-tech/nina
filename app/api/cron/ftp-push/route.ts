@@ -1,87 +1,26 @@
 import { NextResponse } from "next/server";
-import { cookies } from "next/headers";
-import { ADMIN_COOKIE, readSessionToken } from "@/lib/adminAuth";
+import { getActiveAdminFromCookies } from "@/lib/admin/adminSession";
 import { createAdminSupabase } from "@/lib/supabase";
-import { pushWorkOrderToFtp, type FtpPushableOrder } from "@/lib/ftp/push";
+import { attemptFtpPush, FTP_ROW_COLUMNS, type FtpRow } from "@/lib/ftp/push";
 import { isValidCronSecret } from "@/lib/cron/cronAuth";
 
 // Vercel Cron 定期打這支（見 vercel.json 的 crons 設定），把 ftp_status='pending' 的工單
-// 逐筆推上 NAS；也允許已登入的後台管理員直接打這支手動觸發。這支路徑不在 middleware.ts
+// 逐筆推上 NAS；也允許已登入（且帳號仍啟用）的後台管理員直接打這支手動觸發。這支路徑不在 middleware.ts
 // 的 /api/admin/* 保護範圍內（matcher 沒收 /api/cron/*），認證邏輯全部自己做。
 export const runtime = "nodejs";
 export const maxDuration = 60;
 export const dynamic = "force-dynamic";
 
 const BATCH_LIMIT = 20;
-const MAX_TRIES = 5;
-
-type PendingRow = {
-  id: string;
-  storage_path: string;
-  file_name: string;
-  customer_name: string | null;
-  ftp_meta: Record<string, unknown> | null;
-};
 
 async function hasValidAdminCookie(): Promise<boolean> {
-  const token = cookies().get(ADMIN_COOKIE)?.value;
-  const secret = process.env.ADMIN_SESSION_SECRET;
-  if (!token || !secret) return false;
-  const session = await readSessionToken(token, secret);
-  return Boolean(session?.sub);
+  // cookie 有效之外還要帳號現在仍啟用（停用的管理員不能再觸發推送）。
+  return (await getActiveAdminFromCookies()).ok;
 }
 
 async function isAuthorized(req: Request): Promise<boolean> {
   if (isValidCronSecret(req.headers.get("authorization"), process.env.CRON_SECRET)) return true;
   return hasValidAdminCookie();
-}
-
-/**
- * 逐筆推送，個別 try/catch——單筆失敗（含事後寫 DB 失敗）都不能讓其他筆停擺。
- * 成功：ftp_status='ok' + ftp_path + ftp_meta.pushed_at。
- * 失敗：tries+1；未達 MAX_TRIES 前維持 'pending' 供下次 Cron 重試，達到才停到 'failed'。
- */
-async function processPendingRow(
-  db: NonNullable<ReturnType<typeof createAdminSupabase>>,
-  row: PendingRow,
-): Promise<"ok" | "failed"> {
-  const baseMeta = row.ftp_meta ?? {};
-  try {
-    const order: FtpPushableOrder = {
-      storage_path: row.storage_path,
-      file_name: row.file_name,
-      customer_name: row.customer_name,
-    };
-    const result = await pushWorkOrderToFtp(order);
-    const { error } = await db
-      .from("work_orders")
-      .update({
-        ftp_status: "ok",
-        ftp_path: result.remotePath,
-        ftp_meta: { ...baseMeta, pushed_at: new Date().toISOString(), last_error: null },
-      })
-      .eq("id", row.id);
-    if (error) console.error(`[cron/ftp-push] 標記成功失敗 (${row.id}):`, error.message);
-    return "ok";
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    console.error(`[cron/ftp-push] 推送失敗 (${row.id}):`, message);
-    try {
-      const tries = Number((baseMeta as { tries?: unknown }).tries ?? 0) + 1;
-      const nextStatus = tries >= MAX_TRIES ? "failed" : "pending";
-      const { error } = await db
-        .from("work_orders")
-        .update({
-          ftp_status: nextStatus,
-          ftp_meta: { ...baseMeta, tries, last_error: message, last_try_at: new Date().toISOString() },
-        })
-        .eq("id", row.id);
-      if (error) console.error(`[cron/ftp-push] 記錄失敗狀態失敗 (${row.id}):`, error.message);
-    } catch (writeErr) {
-      console.error(`[cron/ftp-push] 記錄失敗狀態時拋錯 (${row.id}):`, writeErr);
-    }
-    return "failed";
-  }
 }
 
 async function handlePendingBatch(req: Request) {
@@ -94,7 +33,7 @@ async function handlePendingBatch(req: Request) {
 
   const { data, error } = await db
     .from("work_orders")
-    .select("id, storage_path, file_name, customer_name, ftp_meta")
+    .select(FTP_ROW_COLUMNS)
     .eq("ftp_status", "pending")
     .eq("is_demo", false)
     .order("created_at", { ascending: true })
@@ -105,12 +44,14 @@ async function handlePendingBatch(req: Request) {
     return NextResponse.json({ ok: false, error: "list_failed" }, { status: 502 });
   }
 
-  const rows = (data ?? []) as PendingRow[];
+  // 逐筆推送；狀態機（失敗 tries+1、未達上限維持 pending、達上限才 failed）在 lib/ftp/push.ts 的
+  // attemptFtpPush，跟收檔背景推、後台重推、MCP 重推是同一份。單筆失敗不會讓其他筆停擺（它永不 throw）。
+  const rows = (data ?? []) as FtpRow[];
   let ok = 0;
   let failed = 0;
   for (const row of rows) {
-    const outcome = await processPendingRow(db, row);
-    if (outcome === "ok") ok++;
+    const outcome = await attemptFtpPush(row);
+    if (outcome.result === "ok") ok++;
     else failed++;
   }
 

@@ -1,6 +1,5 @@
 import { NextResponse } from "next/server";
 import { authorizeAdminRequest } from "@/lib/admin/adminRequest";
-import { getAdminById } from "@/lib/adminUsers";
 import { recordScan } from "@/lib/workOrderScans";
 
 export const runtime = "nodejs";
@@ -59,9 +58,9 @@ export async function POST(req: Request) {
   if (!raw) return NextResponse.json({ ok: false, error: "bad_payload" }, { status: 400 });
   const fallbackStation = sanitizeFallbackStation(body.fallbackStation);
 
-  // admin_name 一律 server 端依 cookie 的 sub 查 admin_users，不信任前端傳來的任何名字欄位。
-  const admin = await getAdminById(auth.adminId);
-  const adminName = admin?.name || admin?.email || "管理員";
+  // admin_name 一律用 server 端依 cookie 的 sub 查到的 admin_users（authorizeAdminRequest 已查過、確認仍啟用），
+  // 不信任前端傳來的任何名字欄位。
+  const adminName = auth.admin.name || auth.admin.email || "管理員";
 
   const result = await recordScan({ raw, fallbackStation, adminId: auth.adminId, adminName });
   if (!result.ok) {
