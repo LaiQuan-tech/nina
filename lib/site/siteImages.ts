@@ -65,6 +65,8 @@ export async function getReadySiteImageMap(): Promise<Record<string, SlotImage>>
 function toAdminRecord(slot: ImageSlot, row?: SiteImageDbRecord): SiteImageAdminRecord {
   return {
     ...slot,
+    // 前台實際用的是 DB 的 alt（mapReadyRows）；改過就顯示改過的，沒有列才用程式預設。
+    alt: row?.alt?.trim() ? row.alt : slot.alt,
     storagePath: row?.storage_path ?? null,
     publicUrl: row?.public_url ?? null,
     source: row?.source ?? null,
@@ -96,15 +98,34 @@ export async function uploadSiteImage(input: {
   adminId: string;
   width?: number;
   height?: number;
+  /** 指定 alt；沒指定就沿用這個圖位目前的 alt（後台或 MCP 改過的不會被換圖蓋掉），沒有才用程式預設。 */
+  alt?: string;
+  /** 'upload'（預設，後台／MCP 換圖）或 'ai'（MCP AI 重產）。 */
+  source?: "upload" | "ai";
+  model?: string | null;
+  prompt?: string;
+  /**
+   * 樂觀鎖（MCP 兩步確認用）：預覽時看到的 storage_path（沒有圖＝null）。現況不同就丟 site_image_conflict，
+   * 什麼都不寫（例：預覽後同事在後台換過圖）。undefined＝不檢查（後台換圖）。
+   */
+  expectedPreviousPath?: string | null;
 }): Promise<SiteImageAdminRecord> {
   const db = createAdminSupabase();
   if (!db) throw new Error("site_images_db_not_configured");
 
-  const { data: previous } = await db
+  const { data: previous, error: previousError } = await db
     .from("site_images")
-    .select("storage_path")
+    .select("storage_path, alt")
     .eq("slot_key", input.slot.slotKey)
     .maybeSingle();
+  if (input.expectedPreviousPath !== undefined) {
+    if (previousError) throw new Error(`site_images_query_failed:${previousError.code}`);
+    const current = (previous?.storage_path as string | null | undefined) ?? null;
+    if (current !== input.expectedPreviousPath) throw new Error("site_image_conflict");
+  }
+  const previousAlt = typeof previous?.alt === "string" && previous.alt.trim() ? (previous.alt as string) : null;
+  const alt = input.alt ?? previousAlt ?? input.slot.alt;
+  const source = input.source ?? "upload";
 
   const storagePath = buildStoragePath(input.slot.slotKey, input.extension);
   const { error: uploadError } = await db.storage.from(SITE_MEDIA_BUCKET).upload(storagePath, input.bytes, {
@@ -122,11 +143,11 @@ export async function uploadSiteImage(input: {
     label: input.slot.label,
     storage_path: storagePath,
     public_url: publicUrl,
-    alt: input.slot.alt,
-    prompt: input.slot.subject,
+    alt,
+    prompt: input.prompt ?? input.slot.subject,
     aspect: input.slot.aspect,
-    source: "upload",
-    model: null,
+    source,
+    model: input.model ?? null,
     width: input.width ?? null,
     height: input.height ?? null,
     sort: input.slot.sort,
@@ -151,8 +172,9 @@ export async function uploadSiteImage(input: {
   return {
     ...input.slot,
     storagePath,
+    alt,
     publicUrl,
-    source: "upload",
+    source,
     status: "ready",
     width: input.width ?? null,
     height: input.height ?? null,

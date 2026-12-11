@@ -261,8 +261,16 @@ export type Snapshot =
       /** 狀態指紋：執行前跟 DB 現況逐字比對（例：updated_at）。 */
       state: string;
       preview: Record<string, unknown>;
-      execute: () => Promise<ExecResult>;
+      /** ctx：這張 confirm_token 的 nonce／iat（要做冪等的工具用它推導固定的寫入位置）。 */
+      execute: (ctx: ExecCtx) => Promise<ExecResult>;
+      /**
+       * 同一張 confirm_token 重送（nonce 已用過）時呼叫：回 ExecResult＝上次其實已經做完，照樣回成功結果（冪等）；
+       * 回 null＝沒有可回的結果，照一般「已用過」拒絕。只有能用 nonce 找回上次結果的工具才提供。
+       */
+      replay?: (ctx: ExecCtx) => Promise<ExecResult | null>;
     };
+
+export type ExecCtx = { nonce: string; iat: number };
 
 export async function twoStep(
   deps: McpDeps,
@@ -334,7 +342,28 @@ export async function twoStep(
     console.error("[mcp] 確認碼用過紀錄寫入失敗", tool, err instanceof Error ? err.message : err);
     return errText("暫時無法確認這個 confirm_token 有沒有用過，為安全起見沒有執行。請重新取得 confirm_token 再試。");
   }
-  if (!first) return errText("這個 confirm_token 已經用過了（每個只能用一次）。要再做一次請重新呼叫（不帶 confirm_token）取得新的。");
+  const ctx: ExecCtx = { nonce: v.payload.nonce, iat: v.payload.iat };
+  if (!first) {
+    if (snap.replay) {
+      let again: ExecResult | null = null;
+      try {
+        again = await snap.replay(ctx);
+      } catch (err) {
+        console.error("[mcp] 重送查詢例外", tool, err instanceof Error ? err.message : err);
+      }
+      if (again && again.ok) {
+        await deps.audit({
+          action: `mcp.replay.${tool}`,
+          entity: snap.entity,
+          entityId: snap.entityId,
+          summary: `「${tool}」同一個 confirm_token 重送：${snap.ref}（回上次的結果，沒有再執行）`,
+          diff: { replay: true, ...(again.auditDiff ?? {}) },
+        });
+        return jsonText({ executed: true, replay: true, target: snap.ref, ...again.result });
+      }
+    }
+    return errText("這個 confirm_token 已經用過了（每個只能用一次）。要再做一次請重新呼叫（不帶 confirm_token）取得新的。");
+  }
 
   // 執行紀錄先寫（strict）：每日上限靠它計數，寫不進去就不執行。
   const started = await deps.auditStrict({
@@ -362,7 +391,7 @@ export async function twoStep(
 
   let r: ExecResult;
   try {
-    r = await snap.execute();
+    r = await snap.execute(ctx);
   } catch (err) {
     console.error("[mcp] 兩步確認執行例外", tool, err instanceof Error ? err.message : err);
     r = { ok: false, error: "執行時發生未預期的錯誤，資料可能沒有被改動。請用唯讀工具確認目前狀態。" };

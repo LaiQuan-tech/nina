@@ -280,17 +280,17 @@ const realWrites = (h: Harness) => h.writes.filter((w) => !w.startsWith("(read)"
 
 /* ------------------------------------------------------------------ 工具清單 */
 
-test("工具清單：22 支（唯讀 14、預覽後寫入 4、兩步確認 4），描述是中文、都有 annotations；沒有刪除／帳號／demo 工具", () => {
+test("工具清單：26 支（唯讀 14、預覽後寫入 5、兩步確認 7），描述是中文、都有 annotations；沒有刪除／帳號／demo 工具", () => {
   const h = harness();
   const all = [...TOOL_NAMES.read, ...TOOL_NAMES.preview, ...TOOL_NAMES.twoStep];
-  assert.equal(all.length, 22);
+  assert.equal(all.length, 26);
   assert.deepEqual([...h.tools.keys()].sort(), [...all].sort());
   for (const [name, t] of h.tools) {
     assert.match(t.config.description, /[一-鿿]/, `${name} 描述要是中文`);
     assert.equal(typeof t.config.annotations.readOnlyHint, "boolean", name);
     assert.equal(t.config.annotations.readOnlyHint, (TOOL_NAMES.read as readonly string[]).includes(name), name);
   }
-  for (const banned of ["delete", "admin_user", "password", "demo", "site_image_upload", "create_work_order"]) {
+  for (const banned of ["delete", "admin_user", "password", "demo", "site_image_upload", "member_account"]) {
     assert.ok(![...h.tools.keys()].some((n) => n.includes(banned) && n !== "list_site_images"), banned);
   }
 });

@@ -420,7 +420,9 @@ export function registerReadTools(server: ToolRegistrar, deps: McpDeps) {
     "list_site_images",
     {
       title: "網站圖片圖位",
-      description: "官網 14 個圖位的現況（圖位、用途說明、公開網址、尺寸、狀態、更新時間）。換圖只能在後台做，MCP 不開放。",
+      description:
+        "官網各圖位的現況（圖位、用途說明、替代文字 alt、公開網址、尺寸、來源、狀態、更新時間）。" +
+        "換圖用 replace_site_image_from_url、AI 重產用 regenerate_site_image、改替代文字用 update_site_image_alt。",
       inputSchema: z.object({}),
       annotations: READ_ONLY,
     },

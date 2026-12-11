@@ -4,12 +4,14 @@ import { listProcessingItems, type ProcessingItemOption } from "@/lib/erp";
 import type { IntakeSession } from "@/lib/intakeSessions";
 import { normalizePhone } from "@/lib/members";
 import { resolveProductForOrder } from "@/lib/productLookup";
-import { listSiteImageRecords, type SiteImageAdminRecord } from "@/lib/site/siteImages";
+import { listSiteImageRecords, uploadSiteImage, type SiteImageAdminRecord } from "@/lib/site/siteImages";
 import { signedPrintUrl, signedPrintUrls } from "@/lib/storage";
 import { decodeBarcode, type StationKey } from "@/lib/workOrder/barcode";
 import { recordScan, type RecordScanResult } from "@/lib/workOrderScans";
 import {
   buildWorkOrderSearchTerm,
+  createWorkOrder,
+  findWorkOrderIdByStoragePath,
   listWorkOrders,
   replaceWorkOrderItems,
   type ProductResolution,
@@ -23,6 +25,13 @@ import {
 } from "@/lib/workOrders";
 import type { FtpAttemptOutcome, FtpRow } from "@/lib/ftp/push";
 import type { ThumbnailGenerateResponse } from "@/lib/thumbnail/response";
+import { waitUntil } from "@vercel/functions";
+import type { ParseOk } from "@/lib/filename/types";
+import { fetchRemoteFile, type FetchedFile } from "@/lib/net/remoteFile";
+import { isGeneratedPrintFilePath } from "@/lib/upload/path";
+import { finalizeUploadWith, type FinalizeResult } from "@/lib/upload/flow";
+import type { ImageSlot } from "@/lib/site/imageSlots";
+import type { SiteImageExtension } from "@/lib/site/imageUpload";
 
 /**
  * MCP 工具用的資料存取（service role、no-store）。🔴 規則：
@@ -539,6 +548,179 @@ export async function signOriginal(path: string, fileName: string, seconds: numb
   return signedPrintUrl(path, seconds, fileName);
 }
 
+/* ------------------------------------------------------------------ 第二批：從網址建工單、站圖 */
+
+/** 從公開 https 網址抓檔（SSRF 防護見 lib/net/remoteFile.ts）。失敗丟 RemoteFetchError（訊息可直接給 AI 看）。 */
+export async function fetchRemote(url: string, maxBytes: number): Promise<FetchedFile> {
+  return fetchRemoteFile(url, { maxBytes });
+}
+
+/** 以 storage_path 找正式工單（冪等用）。查詢失敗 throw（不可當成「沒有」，否則會重複建單）。 */
+export async function orderByStoragePath(path: string): Promise<{ id: string; order_no: string | null } | null> {
+  const { data, error } = await db()
+    .from("work_orders")
+    .select("id, order_no")
+    .eq("storage_path", path)
+    .order("created_at", { ascending: true })
+    .limit(1);
+  if (error) throw new Error(`work_orders by storage_path failed: ${error.message}`);
+  const row = (data?.[0] as { id: string; order_no: string | null } | undefined) ?? null;
+  return row;
+}
+
+/**
+ * 把抓回來的印刷檔存進私有 print-files（upsert:false，不覆寫）。路徑已存在（同一張 confirm_token 上一次存過）
+ * 而且大小相同 → 'exists'，可以接著建單；其他失敗 → 'error'。
+ */
+export async function storePrintFile(path: string, bytes: Buffer, contentType: string): Promise<"created" | "exists" | "error"> {
+  if (!isGeneratedPrintFilePath(path)) return "error";
+  const client = db();
+  const { error } = await client.storage.from("print-files").upload(path, bytes, { contentType, upsert: false });
+  if (!error) return "created";
+  const { statPrintFile } = await import("@/lib/storage");
+  const stat = await statPrintFile(path);
+  if (stat.status === "found" && stat.size === bytes.length) return "exists";
+  console.error("[mcp] 存印刷檔失敗", error.message);
+  return "error";
+}
+
+export async function removePrintFile(path: string): Promise<boolean> {
+  const { removeUploadedPrintFile } = await import("@/lib/storage");
+  return removeUploadedPrintFile(path);
+}
+
+/**
+ * 跟客人上傳同一個收尾（lib/upload/flow.ts finalizeUploadWith）：查 ERP → 建單（storage_path 唯一索引擋重複）→
+ * waitUntil 背景縮圖＋推 NAS。差別只在會員不是從 cookie 取，而是管理員指定（已驗過存在且非 demo）。
+ */
+export async function finalizeUrlOrder(args: {
+  parsed: ParseOk;
+  fileName: string;
+  storagePath: string;
+  memberId: string | null;
+}): Promise<FinalizeResult> {
+  return finalizeUploadWith(
+    { parsed: args.parsed, fileName: args.fileName, storagePath: args.storagePath, sessionId: null },
+    {
+      resolveProduct: resolveProductForOrder,
+      currentMemberId: async () => args.memberId,
+      createOrder: (segments, fileName, storagePath, product, sessionId, memberId) =>
+        createWorkOrder(segments, fileName, storagePath, product, sessionId, memberId),
+      findOrderIdByStoragePath: findWorkOrderIdByStoragePath,
+      startBackgroundJobs: (orderId) => {
+        // 跟 lib/upload/server.ts 一樣：縮圖、FTP 各一個 waitUntil，永不 throw、不擋回應。模組在這裡才載入。
+        waitUntil(
+          import("@/lib/thumbnail/kick")
+            .then(({ kickThumbnail }) => kickThumbnail(orderId))
+            .catch((err) => console.error("[mcp] background thumbnail failed:", err))
+        );
+        waitUntil(
+          import("@/lib/ftp/push")
+            .then(({ pushAndRecordByOrderId }) => pushAndRecordByOrderId(orderId))
+            .catch((err) => console.error("[mcp] background ftp push failed:", err))
+        );
+      },
+      markSubmitted: async () => {},
+    }
+  );
+}
+
+export type SiteImageDbRow = {
+  slot_key: string;
+  storage_path: string | null;
+  public_url: string | null;
+  alt: string;
+  source: string | null;
+  model: string | null;
+  width: number | null;
+  height: number | null;
+  status: string;
+  is_active: boolean;
+  updated_at: string;
+};
+
+/** 一個圖位目前在 DB 的列（沒有列回 null；查詢失敗 throw）。 */
+export async function siteImageRow(slotKey: string): Promise<SiteImageDbRow | null> {
+  const { data, error } = await db()
+    .from("site_images")
+    .select("slot_key, storage_path, public_url, alt, source, model, width, height, status, is_active, updated_at")
+    .eq("slot_key", slotKey)
+    .maybeSingle();
+  if (error) throw new Error(`site_images lookup failed: ${error.message}`);
+  return (data as SiteImageDbRow | null) ?? null;
+}
+
+/** sharp 解碼＋2500 萬像素上限（跟後台換圖同一支）。sharp 在這裡才載入。 */
+export async function decodeSiteImage(bytes: Uint8Array, ext: SiteImageExtension) {
+  const { decodeImageMetadata } = await import("@/lib/site/imageDecode");
+  return decodeImageMetadata(bytes, ext);
+}
+
+export type SiteImageReplace = {
+  slot: ImageSlot;
+  bytes: Uint8Array;
+  mimeType: string;
+  extension: SiteImageExtension;
+  adminId: string;
+  width: number;
+  height: number;
+  alt?: string;
+  source: "upload" | "ai";
+  model?: string | null;
+  prompt?: string;
+  expectedPreviousPath: string | null;
+};
+
+/** 跟後台換圖同一支 uploadSiteImage（新檔→upsert 列→刪舊檔），再 revalidatePath("/") 讓首頁看到新圖。 */
+export async function replaceSiteImage(input: SiteImageReplace) {
+  const image = await uploadSiteImage(input);
+  try {
+    const { revalidatePath } = await import("next/cache");
+    revalidatePath("/");
+  } catch (err) {
+    console.warn("[mcp] revalidatePath 失敗（首頁是 force-dynamic，不影響顯示）", err instanceof Error ? err.message : err);
+  }
+  return image;
+}
+
+/** 只改 alt；updated_at 必須還是預覽時看到的值（樂觀鎖）。 */
+export async function updateSiteImageAlt(
+  slotKey: string,
+  alt: string,
+  expectedUpdatedAt: string
+): Promise<{ ok: true; updated_at: string } | { ok: false; reason: "conflict" | "error" }> {
+  const { data, error } = await db()
+    .from("site_images")
+    .update({ alt })
+    .eq("slot_key", slotKey)
+    .eq("updated_at", expectedUpdatedAt)
+    .select("updated_at");
+  if (error) {
+    console.error("[mcp] 改 alt 失敗", error.message);
+    return { ok: false, reason: "error" };
+  }
+  const row = (data as Array<{ updated_at: string }> | null)?.[0];
+  if (!row) return { ok: false, reason: "conflict" };
+  try {
+    const { revalidatePath } = await import("next/cache");
+    revalidatePath("/");
+  } catch {
+    /* 首頁是 force-dynamic */
+  }
+  return { ok: true, updated_at: row.updated_at };
+}
+
+export async function imageGenInfo(): Promise<{ configured: boolean; model: string }> {
+  const { imageGenConfigured, DEFAULT_IMAGE_MODEL } = await import("@/lib/ai/image");
+  return { configured: imageGenConfigured(), model: DEFAULT_IMAGE_MODEL };
+}
+
+/** Gemini 生成一張圖（只試 1 次、整體 timeoutMs）。失敗丟 ImageGenError（message：timeout／blocked_*／http_*／no_image_*）。 */
+export async function generateSiteImage(input: { prompt: string; aspect: string; timeoutMs: number }) {
+  const { generateImage } = await import("@/lib/ai/image");
+  return generateImage({ prompt: input.prompt, aspect: input.aspect, maxAttempts: 1, timeoutMs: input.timeoutMs });
+}
+
 export const productionData = {
   overview,
   recentScans,
@@ -567,6 +749,17 @@ export const productionData = {
   retryFtp,
   ftpPreviewPath,
   signOriginal,
+  fetchRemote,
+  orderByStoragePath,
+  storePrintFile,
+  removePrintFile,
+  finalizeUrlOrder,
+  siteImageRow,
+  decodeSiteImage,
+  replaceSiteImage,
+  updateSiteImageAlt,
+  imageGenInfo,
+  generateSiteImage,
 };
 
 export type McpData = typeof productionData;

@@ -17,7 +17,7 @@ type GeminiImageResponse = {
   candidates?: Array<{ content?: { parts?: Part[] }; finishReason?: string }>;
 };
 
-async function once(prompt: string, aspect: string | undefined, model: string, apiKey: string) {
+async function once(prompt: string, aspect: string | undefined, model: string, apiKey: string, signal?: AbortSignal) {
   const generationConfig: Record<string, unknown> = { responseModalities: ["IMAGE"] };
   if (aspect) generationConfig.imageConfig = { aspectRatio: aspect };
 
@@ -25,6 +25,7 @@ async function once(prompt: string, aspect: string | undefined, model: string, a
     method: "POST",
     headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
     body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: prompt }] }], generationConfig }),
+    signal,
   });
 
   if (!res.ok) {
@@ -56,6 +57,11 @@ export async function generateImage(opts: {
   aspect?: string;
   model?: string;
   maxAttempts?: number;
+  /**
+   * 整體時間預算（毫秒，含重試與等待）。到點就中止連線、丟 ImageGenError("timeout")，不會再開下一次嘗試。
+   * serverless（maxDuration 60）裡呼叫一定要設，才能在平台砍掉函式之前回清楚的錯誤。
+   */
+  timeoutMs?: number;
   onAttempt?: (n: number, err?: string) => void;
 }): Promise<GeneratedImage> {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -65,17 +71,28 @@ export async function generateImage(opts: {
   const max = opts.maxAttempts ?? 4;
   let last = "";
 
+  const deadline = opts.timeoutMs ? Date.now() + opts.timeoutMs : null;
+
   for (let attempt = 1; attempt <= max; attempt++) {
+    const remaining = deadline === null ? null : deadline - Date.now();
+    if (remaining !== null && remaining <= 0) {
+      last = "timeout";
+      break;
+    }
     try {
       opts.onAttempt?.(attempt);
-      const r = await once(opts.prompt, opts.aspect, model, apiKey);
+      const signal = remaining === null ? undefined : AbortSignal.timeout(remaining);
+      const r = await once(opts.prompt, opts.aspect, model, apiKey, signal);
       return { ...r, model, attempts: attempt };
     } catch (err) {
-      last = err instanceof Error ? err.message : String(err);
-      const fatal = last.startsWith("blocked_") || /^http_4\d\d/.test(last);
+      const aborted = err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
+      last = aborted ? "timeout" : err instanceof Error ? err.message : String(err);
+      const fatal = last === "timeout" || last.startsWith("blocked_") || /^http_4\d\d/.test(last);
       opts.onAttempt?.(attempt, last);
       if (fatal || attempt === max) break;
-      await new Promise((r) => setTimeout(r, Math.min(2000 * attempt, 12000)));
+      const wait = Math.min(2000 * attempt, 12000);
+      if (deadline !== null && Date.now() + wait >= deadline) break;
+      await new Promise((r) => setTimeout(r, wait));
     }
   }
   throw new ImageGenError(last || "generate_failed");
