@@ -1,6 +1,7 @@
 {
   "regions": ["hnd1"],
   "crons": [
-    { "path": "/api/cron/ftp-push", "schedule": "0 18 * * *" }
+    { "path": "/api/cron/ftp-push", "schedule": "0 18 * * *" },
+    { "path": "/api/cron/orphan-cleanup", "schedule": "0 19 * * *" }
   ]
 }
