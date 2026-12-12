@@ -6,26 +6,31 @@ import { runOrphanCleanup, type OrphanCandidate } from "@/lib/cron/orphanCleanup
 
 // Vercel Cron 每日打這支（見 vercel.json），清掉 print-files bucket 裡沒有工單參照、超過 24 小時的
 // 印刷檔原檔／自動縮圖（規則與防護見 lib/cron/orphanCleanup.ts、supabase/orphan_cleanup.sql）。
-// 認證同 ftp-push：CRON_SECRET 或仍啟用的後台管理員 cookie。?dry=1 只回報不刪。
+// 認證同 ftp-push：CRON_SECRET 或仍啟用的後台管理員 cookie（cookie＋GET 強制只回報）。?dry=1 只回報不刪。
 export const runtime = "nodejs";
 export const maxDuration = 60;
 export const dynamic = "force-dynamic";
 
 const BUCKET = "print-files";
 
-async function isAuthorized(req: Request): Promise<boolean> {
-  if (isValidCronSecret(req.headers.get("authorization"), process.env.CRON_SECRET)) return true;
-  return (await getActiveAdminFromCookies()).ok;
+type Auth = "cron" | "admin" | null;
+
+async function authorize(req: Request): Promise<Auth> {
+  if (isValidCronSecret(req.headers.get("authorization"), process.env.CRON_SECRET)) return "cron";
+  return (await getActiveAdminFromCookies()).ok ? "admin" : null;
 }
 
 async function handle(req: Request) {
-  if (!(await isAuthorized(req))) {
+  const auth = await authorize(req);
+  if (!auth) {
     return NextResponse.json({ ok: false, error: "unauthorized" }, { status: 401 });
   }
   const db = createAdminSupabase();
   if (!db) return NextResponse.json({ ok: false, error: "db_not_configured" }, { status: 502 });
 
-  const dryRun = new URL(req.url).searchParams.get("dry") === "1";
+  // 管理員 cookie 走 GET 一律只回報不刪：跨站連結（SameSite=Lax 會帶 cookie）不能讓管理員在不知情下觸發刪除。
+  // 真刪只有 Vercel Cron（CRON_SECRET）或管理員 POST。
+  const dryRun = new URL(req.url).searchParams.get("dry") === "1" || (auth === "admin" && req.method !== "POST");
 
   try {
     const result = await runOrphanCleanup(
