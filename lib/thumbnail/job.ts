@@ -45,9 +45,19 @@ export type ThumbnailJobDeps = {
   uploadNewThumbnail(path: string, jpeg: Buffer): Promise<boolean>;
   /** 刪掉這次嘗試自己上傳、但確定不會被 DB 參照的檔（盡力而為，失敗不影響結果）。 */
   removeThumbnail(path: string): Promise<void>;
+  /**
+   * 原檔下載完、渲染前的附帶工作（目前是檔案預檢，lib/preflight/hook.ts）。盡力而為：拿到的是另一份 bytes 拷貝，
+   * 丟錯、逾時（AFTER_DOWNLOAD_TIMEOUT_MS）都只記 log，絕不影響縮圖結果、狀態機與租約。
+   */
+  afterDownload?: (row: ThumbnailRow, bytes: Uint8Array) => Promise<void>;
+  /** 測試用：覆寫 AFTER_DOWNLOAD_TIMEOUT_MS。 */
+  afterDownloadTimeoutMs?: number;
   now?: () => number;
   newLeaseId?: () => string;
 };
+
+/** afterDownload 最多等這麼久就放手繼續產圖（遠短於產圖租約與函式 maxDuration）。 */
+export const AFTER_DOWNLOAD_TIMEOUT_MS = 15_000;
 
 export type ThumbnailJobResult = {
   /** confirmed=true 時是 DB 的實際狀態；false 時是最後已知的狀態（寫回或重讀失敗，DB 現況不確定）。 */
@@ -117,6 +127,27 @@ function sameThumbnailState(
   );
 }
 
+/** 跑 afterDownload：同步 throw、非同步 reject、逾時一律吞掉（只記 log），永遠 resolve。 */
+async function runAfterDownload(row: ThumbnailRow, source: ArrayBuffer, deps: ThumbnailJobDeps): Promise<void> {
+  const hook = deps.afterDownload;
+  if (!hook) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const task = Promise.resolve()
+    .then(() => hook(row, new Uint8Array(source.slice(0))))
+    .catch((err) => console.error("[thumbnail] afterDownload failed:", err));
+  const timeout = new Promise<void>((resolve) => {
+    timer = setTimeout(() => {
+      console.error("[thumbnail] afterDownload timed out");
+      resolve();
+    }, deps.afterDownloadTimeoutMs ?? AFTER_DOWNLOAD_TIMEOUT_MS);
+  });
+  try {
+    await Promise.race([task, timeout]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 /** 搶到租約之後真正產圖；回傳要寫回 DB 的結果。可重試的失敗一律 throw（由呼叫端記 failed）。 */
 async function produce(row: ThumbnailRow, leaseId: string, deps: ThumbnailJobDeps): Promise<ThumbnailPatch> {
   const released = releaseThumbnailLease(row.thumbnail_meta);
@@ -128,6 +159,8 @@ async function produce(row: ThumbnailRow, leaseId: string, deps: ThumbnailJobDep
   const source = await deps.downloadPrintFile(row.storage_path);
   if (!source) throw new Error("download_failed");
   if (source.byteLength > THUMBNAIL_MAX_SOURCE_BYTES) return tooLarge;
+
+  await runAfterDownload(row, source, deps); // 檔案預檢（盡力而為，不影響下面的產圖）
 
   const jpeg = await deps.renderJpeg(new Uint8Array(source));
   if (!jpeg) {

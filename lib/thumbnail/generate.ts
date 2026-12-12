@@ -8,17 +8,20 @@ import { downloadPrintFile, printFileSize, removeAutoThumbnail, uploadThumbnail 
 import { renderPdfFirstPageToRaw } from "./renderPdf";
 import { readThumbnailRow, runThumbnailJob, type ThumbnailJobResult, type ThumbnailRow } from "./job";
 import { THUMBNAIL_EDGE } from "./policy";
+import { extractCdrZipPreview } from "@/lib/preflight/zip";
+import { createPreflightHook } from "@/lib/preflight/hook";
 
 export type { ThumbnailMeta } from "./policy";
 
 const JPEG_QUALITY = 78;
 
-type SourceKind = "pdf" | "raster" | "unsupported";
+type SourceKind = "pdf" | "raster" | "zip" | "unsupported";
 
 /**
  * 看 magic bytes 分流（不信副檔名——延續 EXT_ALLOW 收檔時就已驗過的邏輯，這裡只管「怎麼渲染」）：
  *   %PDF          → pdf（PDFium 開第 1 頁；.ai 多半是 PDF 相容，走這條）
  *   %!PS / 8BPS   → unsupported（舊版 PostScript .ai／.psd，Phase 1 不硬修，graceful 留空）
+ *   PK\3\4       → zip（CorelDRAW X4+ 的 .cdr；只取內嵌的 previews/ 預覽圖，取不到＝unsupported）
  *   FFD8FF/8950.. /II*␀·MM␀* /RIFF..WEBP → raster（sharp 直通；png/webp 收檔規則本不收，這裡防禦性支援
  *                                           是因為手動補圖端點也共用這支渲染器）
  */
@@ -27,6 +30,7 @@ function detectSourceKind(bytes: Uint8Array): SourceKind {
   if (b.length >= 4 && b[0] === 0x25 && b[1] === 0x50 && b[2] === 0x44 && b[3] === 0x46) return "pdf"; // %PDF
   if (b.length >= 2 && b[0] === 0x25 && b[1] === 0x21) return "unsupported"; // %! (PostScript)
   if (b.length >= 4 && b[0] === 0x38 && b[1] === 0x42 && b[2] === 0x50 && b[3] === 0x53) return "unsupported"; // 8BPS (.psd)
+  if (b.length >= 4 && b[0] === 0x50 && b[1] === 0x4b && b[2] === 0x03 && b[3] === 0x04) return "zip"; // PK\3\4
   if (b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return "raster"; // JPEG
   if (b.length >= 8 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return "raster"; // PNG
   if (
@@ -81,6 +85,19 @@ export async function renderToThumbnailJpeg(bytes: Uint8Array): Promise<Buffer |
     return toThumbBuffer(Buffer.from(raw.data), { width: raw.width, height: raw.height, channels: 4 });
   }
 
+  if (kind === "zip") {
+    // ZIP 版 .cdr：extractCdrZipPreview 要求有 content/ 結構、預覽在 previews/，取出的 bytes 還要是 PNG／JPEG 才交給 sharp。
+    // 手動補圖端點的白名單（jpeg/png/webp/pdf）本來就擋掉 zip，不會走到這裡。
+    const preview = extractCdrZipPreview(bytes);
+    if (!preview) return null;
+    try {
+      return await toThumbBuffer(Buffer.from(preview));
+    } catch (err) {
+      console.error("[thumbnail] renderToThumbnailJpeg (cdr preview) failed:", err);
+      return null;
+    }
+  }
+
   // raster：sharp 自己認得出實際格式（jpg/png/tif/webp），不需要再告訴它 raw 參數。
   try {
     return await toThumbBuffer(Buffer.from(bytes));
@@ -105,6 +122,11 @@ export async function ensureThumbnail(order: ThumbnailRow): Promise<ThumbnailJob
     renderJpeg: renderToThumbnailJpeg,
     uploadNewThumbnail: (path, jpeg) => uploadThumbnail(path, jpeg, { upsert: false }),
     removeThumbnail: removeAutoThumbnail,
+    // 檔案預檢（.ai／.cdr／.pdf）：同一次下載順手跑，寫 work_orders.preflight。pdf-lib 用到才載入。
+    afterDownload: createPreflightHook({
+      db,
+      runPreflight: async (input) => (await import("@/lib/preflight")).runPreflight(input),
+    }),
   });
 }
 

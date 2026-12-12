@@ -8,7 +8,9 @@ const nextConfig = {
     staleTimes: { dynamic: 0 },
     // @hyzyla/pdfium 被 webpack 打包後，ESM 版取 createRequire 的寫法會壞（init 丟 TypeError: e is not a function），
     // PDF／.ai 縮圖因此從未產成功。改成不打包、執行時直接 require node_modules，pdfium.wasm 也會被檔案追蹤帶進函式。
-    serverComponentsExternalPackages: ["@hyzyla/pdfium"],
+    // pdf-lib（檔案預檢）也不打包：伺服器端以 Node require 載入 cjs 版，lib/preflight/pdfLibGuard.ts 對它的
+    // DecodeStream 原型裝的解碼上限才保證打在同一份模組實例上（守門本身也透過 pdf-lib 公開 API 取原型並自我驗證）。
+    serverComponentsExternalPackages: ["@hyzyla/pdfium", "pdf-lib"],
   },
   // 防點擊劫持：後台（含 MCP 授權同意頁 /admin/mcp/connect）一律不准被任何網站嵌進 iframe。
   // 同意頁按一下「允許」就會把後台操作權交給 AI，被透明 iframe 疊在別的網站上誘導點擊就完了。

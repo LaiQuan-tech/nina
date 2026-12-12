@@ -556,6 +556,36 @@ test("唯讀工具：每次記一筆 mcp.read.* 精簡稽核；get_work_order �
   assert.equal(fn.json?.ok, false);
 });
 
+test("get_work_order：preflight 摘要（status／kind／appVersion／trimMm／issues）；沒預檢或壞資料 → null", async () => {
+  const pf = {
+    v: 1,
+    status: "error",
+    kind: "ai-pdf",
+    app: "Adobe Illustrator",
+    appVersion: "27.0",
+    trimMm: { w: 90, h: 54 },
+    fontsNotEmbedded: ["MingLiU"],
+    issues: [{ level: "error", code: "FONT_NOT_EMBEDDED", message: "字體未嵌入／未轉外框：MingLiU" }],
+    checkedAt: "2026-12-12T00:00:00.000Z",
+  };
+  const h = harness({ preflight: pf });
+  const r = await h.call("get_work_order", { order: "CK1151211-0099" });
+  assert.equal(r.isError, false, r.text);
+  assert.deepEqual((r.json?.work_order as Record<string, unknown>).preflight, {
+    status: "error",
+    kind: "ai-pdf",
+    appVersion: "27.0",
+    trimMm: { w: 90, h: 54 },
+    issues: pf.issues,
+  });
+  for (const bad of [null, undefined, { v: 9 }, "x"]) {
+    const hb = harness({ preflight: bad });
+    const rb = await hb.call("get_work_order", { order: "CK1151211-0099" });
+    assert.equal(rb.isError, false, rb.text);
+    assert.equal((rb.json?.work_order as Record<string, unknown>).preflight, null);
+  }
+});
+
 test("🔴 預覽後寫入綁預覽：跳過預覽、預覽 A 執行 A＋B、換人執行 → 全部拒絕不寫入", async () => {
   const h = harness();
   // 跳過預覽：自己從 get_work_order 拿 updated_at 硬送

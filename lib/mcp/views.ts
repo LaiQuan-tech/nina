@@ -4,6 +4,7 @@ import { STATION_LABELS, type StationKey } from "@/lib/workOrder/barcode";
 import type { WorkOrder, WorkOrderEvent, WorkOrderItem, WorkOrderListRow } from "@/lib/workOrders";
 import { asFtpMeta, ftpTries } from "@/lib/ftp/push";
 import { PRODUCTION_ORIGIN } from "@/lib/mcp-oauth/core";
+import { asPreflight } from "@/lib/preflight/types";
 
 /**
  * 給 AI 看的投影：跟後台畫面看到的差不多，但**不給**
@@ -63,6 +64,22 @@ export function thumbnailView(order: Pick<WorkOrder, "thumbnail_path" | "thumbna
   };
 }
 
+/**
+ * 檔案預檢摘要（精簡：status、kind、appVersion、trimMm、issues）。null＝尚未檢查（舊單、非 ai/cdr/pdf、
+ * preflight 欄位還沒套到資料庫、或寫入失敗）。jsonb 被改壞也只回 null，不會讓工具出錯。
+ */
+export function preflightView(order: Pick<WorkOrder, "preflight">) {
+  const pf = asPreflight(order.preflight);
+  if (!pf) return null;
+  return {
+    status: pf.status,
+    kind: pf.kind,
+    appVersion: pf.appVersion ?? null,
+    trimMm: pf.trimMm ?? null,
+    issues: pf.issues,
+  };
+}
+
 export function itemView(item: WorkOrderItem) {
   return { sort: item.sort, code: item.code, name: item.name, qty: item.qty, unit: item.unit };
 }
@@ -99,6 +116,7 @@ export function workOrderDetailView(order: WorkOrder) {
     owner_code: order.owner_code,
     design_name: order.design_name,
     size: { w: order.size_w, h: order.size_h, unit: order.size_unit },
+    preflight: preflightView(order),
     material_raw: order.material_raw,
     material_spec: order.material_spec,
     product_name: order.product_name,

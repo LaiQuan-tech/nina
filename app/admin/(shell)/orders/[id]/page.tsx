@@ -18,6 +18,9 @@ import OrderEditForm from "@/components/order/OrderEditForm";
 import PrintButton from "@/components/order/PrintButton";
 import FtpStatusCard from "@/components/order/FtpStatusCard";
 import StationEventsCard from "@/components/order/StationEventsCard";
+import PreflightCard from "@/components/order/PreflightCard";
+import { shouldPreflight } from "@/lib/preflight/types";
+import { preflightExtFor } from "@/lib/preflight/hook";
 import { requireActiveAdminPage } from "@/lib/admin/adminPageGuard";
 
 export const dynamic = "force-dynamic";
@@ -98,6 +101,12 @@ export default async function AdminOrderPage({
             autoGenerateThumbnail={autoGenerateThumbnail}
           />
         </>
+      )}
+      {/* 檔案預檢（只對 .ai／.cdr／.pdf；preflight 為 null 時顯示「尚未檢查」）。純顯示，demo 也看得到。 */}
+      {shouldPreflight(preflightExtFor(order)) && (
+        <div className="no-print" style={{ maxWidth: 820, margin: "0 auto 18px" }}>
+          <PreflightCard applicable preflight={order.preflight ?? null} />
+        </div>
       )}
       {!readOnly && (
         <div className="no-print" style={{ maxWidth: 820, margin: "0 auto 18px" }}>

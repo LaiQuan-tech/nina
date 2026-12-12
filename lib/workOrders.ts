@@ -65,6 +65,9 @@ export type WorkOrder = {
   ftp_status: string | null; // null(不推)/pending/ok/failed/skipped
   ftp_path: string | null; // 推成功後在 NAS 上的完整路徑（Big5 對應的 UTF-8 顯示）
   ftp_meta: Record<string, unknown>; // {tries,last_error,last_try_at,pushed_at}
+  // ↓ 檔案預檢（supabase/preflight_schema.sql）。null＝未檢查；欄位還沒套到資料庫時 select * 不會有這鍵（undefined）。
+  // 不進 EDITABLE_FIELDS，只由縮圖 job 的 afterDownload（lib/preflight/hook.ts）寫入；讀取一律過 asPreflight()。
+  preflight?: unknown;
 };
 
 // 使用者可手動編輯的欄位白名單（PATCH 只允許改這些）。

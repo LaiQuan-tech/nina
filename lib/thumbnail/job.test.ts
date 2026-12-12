@@ -4,6 +4,11 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { runThumbnailJob, type ThumbnailJobDeps, type ThumbnailRow } from "./job";
 import { autoThumbnailPath, canClaimThumbnail, isThumbnailRetryable, THUMBNAIL_LEASE_MS, THUMBNAIL_MAX_TRIES } from "./policy";
 import { thumbnailGenerateResponse } from "./response";
+import { createPreflightHook } from "../preflight/hook";
+import { runPreflight } from "../preflight";
+import { buildIllustratorPdf, buildZipCdr } from "../preflight/testSamples";
+import { renderToThumbnailJpeg } from "./generate";
+import sharp from "sharp";
 
 // ── 假的 work_orders 表：只實作 job.ts 用到的 supabase-js 介面（select/update + eq/is + select），
 // 語意照 PostgREST：update 的 WHERE 在「執行當下」判斷並寫入（同步完成 = 原子），jsonb 的 eq 是語意相等。
@@ -461,4 +466,152 @@ test("已有縮圖／終態／次數用完 → 完全不碰 DB 寫入", async ()
     assert.equal(h.db.updateCalls, 0);
     assert.equal(h.renders, 0);
   }
+});
+
+// ── 檔案預檢（afterDownload）：盡力而為，絕不影響縮圖 ─────────────────────────
+
+/** 跑一次 job 並取出「縮圖相關」的結果，用來跟沒有預檢時逐欄比較。 */
+async function thumbnailOutcome(setup: (h: Harness) => void) {
+  const h = harness();
+  setup(h);
+  const result = await runThumbnailJob(newRow(), h.deps);
+  const row = h.db.get(ORDER_ID);
+  return {
+    result: { ran: result.ran, confirmed: result.confirmed, inProgress: result.inProgress },
+    thumbnail: { path: row.thumbnail_path, status: row.thumbnail_status, meta: row.thumbnail_meta },
+    renders: h.renders,
+    preflight: row.preflight,
+  };
+}
+
+test("預檢：afterDownload 同步 throw／非同步 reject／逾時 → 縮圖結果與沒有預檢時完全一樣", async () => {
+  const baseline = await thumbnailOutcome(() => {});
+  assert.equal(baseline.thumbnail.status, "ok");
+  const variants: Array<(h: Harness) => void> = [
+    (h) => {
+      h.deps.afterDownload = () => {
+        throw new Error("sync boom");
+      };
+    },
+    (h) => {
+      h.deps.afterDownload = async () => {
+        throw new Error("async boom");
+      };
+    },
+    (h) => {
+      h.deps.afterDownload = () => new Promise<void>(() => {}); // 永遠不回
+      h.deps.afterDownloadTimeoutMs = 20;
+    },
+    (h) => {
+      // 預檢本身回傳亂七八糟、DB 寫入請求回錯
+      h.deps.afterDownload = createPreflightHook({
+        db: brokenWriteDb(),
+        runPreflight: async () => {
+          throw new Error("preflight exploded");
+        },
+      });
+    },
+  ];
+  for (const setup of variants) {
+    const got = await thumbnailOutcome(setup);
+    assert.deepEqual(got.result, baseline.result);
+    assert.deepEqual(got.thumbnail, baseline.thumbnail);
+    assert.equal(got.renders, 1);
+  }
+});
+
+/** 讀得到工單、但 update 一律回錯的假 DB（模擬 preflight 欄位還沒套到正式庫）。 */
+function brokenWriteDb(): SupabaseClient {
+  const order = { id: ORDER_ID, file_name: "a.ai", file_ext: "ai", size_w: 9, size_h: 5.4, size_unit: "cm" };
+  const writes: unknown[] = [];
+  return {
+    from: () => ({
+      select: () => ({ eq: async () => ({ data: [order], error: null }) }),
+      update: (patch: unknown) => ({
+        eq: async () => {
+          writes.push(patch);
+          return { data: null, error: { message: 'column "preflight" does not exist' } };
+        },
+      }),
+    }),
+  } as unknown as SupabaseClient;
+}
+
+test("預檢：預檢寫入失敗（欄位不存在）→ 縮圖仍 ok", async () => {
+  const baseline = await thumbnailOutcome(() => {});
+  const got = await thumbnailOutcome((h) => {
+    h.deps.afterDownload = createPreflightHook({ db: brokenWriteDb(), runPreflight });
+  });
+  assert.deepEqual(got.thumbnail, baseline.thumbnail);
+});
+
+test("預檢：.ai 工單 → 同一次下載寫入 preflight，只動 preflight 欄、不干擾縮圖 CAS；afterDownload 拿到的是拷貝", async () => {
+  const ai = await buildIllustratorPdf();
+  const h = harness();
+  h.db.rows.get(ORDER_ID)!.file_name = "名片.ai";
+  Object.assign(h.db.rows.get(ORDER_ID)!, { file_ext: "ai", size_w: 9, size_h: 5.4, size_unit: "cm" });
+  h.deps.downloadPrintFile = async () => {
+    h.downloads++;
+    return ai.slice().buffer as ArrayBuffer;
+  };
+  let renderedHead = "";
+  h.deps.renderJpeg = async (bytes) => {
+    h.renders++;
+    renderedHead = Buffer.from(bytes.subarray(0, 5)).toString("latin1");
+    return Buffer.from("jpeg");
+  };
+  const hook = createPreflightHook({ db: h.db.client(), runPreflight });
+  h.deps.afterDownload = async (row, bytes) => {
+    await hook(row, bytes);
+    bytes.fill(0); // 就算預檢把 bytes 弄壞，渲染拿到的還是原檔
+  };
+  const result = await runThumbnailJob(newRow(), h.deps);
+  const row = h.db.get(ORDER_ID);
+  assert.equal(result.confirmed, true);
+  assert.equal(row.thumbnail_status, "ok");
+  assert.equal(renderedHead, "%PDF-");
+  assert.equal(h.downloads, 1);
+  const pf = row.preflight as { status: string; kind: string; issues: { code: string }[] };
+  assert.equal(pf.kind, "ai-pdf");
+  assert.equal(pf.status, "error");
+  assert.ok(pf.issues.some((i) => i.code === "FONT_NOT_EMBEDDED"));
+});
+
+test("預檢：.tif 工單不跑預檢（不寫 preflight）", async () => {
+  const h = harness();
+  Object.assign(h.db.rows.get(ORDER_ID)!, { file_name: "a.tif", file_ext: "tif" });
+  let ran = 0;
+  h.deps.afterDownload = createPreflightHook({
+    db: h.db.client(),
+    runPreflight: async (input) => {
+      ran++;
+      return runPreflight(input);
+    },
+  });
+  await runThumbnailJob(newRow(), h.deps);
+  assert.equal(ran, 0);
+  assert.equal(h.db.get(ORDER_ID).preflight, undefined);
+  assert.equal(h.db.get(ORDER_ID).thumbnail_status, "ok");
+});
+
+test("CDR ZIP 縮圖：renderToThumbnailJpeg 取內嵌 previews/thumbnail.png 產出 JPEG；job 寫回 ok", async () => {
+  const png = new Uint8Array(await sharp({ create: { width: 40, height: 20, channels: 3, background: "#09f" } }).png().toBuffer());
+  const cdr = buildZipCdr(png);
+  const jpeg = await renderToThumbnailJpeg(cdr);
+  assert.ok(jpeg);
+  assert.deepEqual([...jpeg!.subarray(0, 3)], [0xff, 0xd8, 0xff]);
+  const metaOut = await sharp(jpeg!).metadata();
+  assert.deepEqual([metaOut.width, metaOut.height], [40, 20]);
+
+  // 沒有預覽圖的 ZIP CDR、普通 zip → null（維持 unsupported）
+  const { buildZip, buildRiffCdr } = await import("../preflight/testSamples");
+  assert.equal(await renderToThumbnailJpeg(buildZip([{ name: "content/riffData.cdr", data: buildRiffCdr("H") }])), null);
+  assert.equal(await renderToThumbnailJpeg(buildZip([{ name: "previews/thumbnail.png", data: png }])), null);
+
+  const h = harness();
+  h.deps.downloadPrintFile = async () => cdr.slice().buffer as ArrayBuffer;
+  h.deps.renderJpeg = renderToThumbnailJpeg;
+  const result = await runThumbnailJob(newRow({ storage_path: "orders/202612/abcdef0123-sample.cdr" }), h.deps);
+  assert.equal(result.row.thumbnail_status, "ok");
+  assert.ok(h.db.get(ORDER_ID).thumbnail_path);
 });
